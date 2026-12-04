@@ -22,7 +22,8 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] YUYV → RGBA on the GPU
 - [x] Raw YUYV file replay (`--input file:`) and recording (`--record`) for camera-independent benchmarks
 - [x] `--list-formats` for checking what a camera can deliver
-- [ ] MJPEG input (many webcams offer 720p/1080p only as MJPEG)
+- [x] MJPEG input: CPU decode with libjpeg-turbo into YUYV, timed as `decode_ms`, picked automatically or with `--pixfmt`, round-trip self-test
+- [ ] MJPEG decode off the capture thread (1080p decode is about 10 ms inline)
 - [x] Replay pacing (`--fps` for file/test input)
 
 ### Performance pass (Dec 2026)

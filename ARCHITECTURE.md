@@ -11,7 +11,8 @@
 | `shaders/yuyv_to_rgba.comp` | one invocation per pixel pair, BT.601 limited range; writes both the raw and the output image, so the output starts as a copy of the frame without a separate copy pass |
 | `shaders/anonymize.comp` | one 16×16 workgroup per image-aligned block that intersects a box: shared-memory block average or solid fill, optional outlines |
 | `shaders/anonymize_serial.comp` | same result, one invocation per block; used for blocks ≤ 8 px where it is faster |
-| `include/frame_source.h`, `src/frame_source.cpp` | `TestPatternSource` (synthetic, with ground-truth boxes), `FileSource` (raw YUYV in memory), `V4l2Source` (mmap streaming, driver timestamps) |
+| `include/frame_source.h`, `src/frame_source.cpp` | `TestPatternSource` (synthetic, with ground-truth boxes), `FileSource` (raw YUYV in memory), `V4l2Source` (mmap streaming, driver timestamps; YUYV, or MJPEG decoded to YUYV) |
+| `include/mjpeg.h`, `src/mjpeg.cpp` | `MjpegDecoder`: libjpeg-turbo decode to planes, packed to YUYV (4:4:4 / 4:2:2 / 4:2:0 / 4:4:0 / 4:1:1 / grey); a stub when built without libturbojpeg |
 | `include/detector.h`, `src/detector.cpp` | `Detector` interface + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `padAndClip` |
 | `include/presenter.h`, `src/presenter.cpp` | GLFW window, swapchain, `vkCmdBlitImage` to the swapchain (letterboxed, optional side by side), keys |
 | `src/main.cpp` | CLI, frame loop, CSV + summary |

@@ -16,6 +16,7 @@ You should see a moving test pattern: raw on the left, and on the right the same
 | Which GPUs do I have? | `./build/obscura_rt --list-devices` |
 | What can my webcam deliver? | `./build/obscura_rt --list-formats /dev/video0` |
 | Webcam, everything hidden | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480` |
+| Webcam at 720p (MJPEG if needed) | `./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720` |
 | Webcam, one fixed region filled | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:100,50,200,300 --mode fill` |
 | Record a raw clip for benchmarks | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --frames 300 --record clip.yuyv --headless` |
 | Replay it at camera speed | `./build/obscura_rt --input file:clip.yuyv --res 640x480 --fps 30` |

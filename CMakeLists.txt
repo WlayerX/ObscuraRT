@@ -17,6 +17,17 @@ option(OBSCURA_BUILD_TESTS "Build the GPU self-test" ON)
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 find_package(glfw3 3.3 REQUIRED)
 
+# Optional: libjpeg-turbo for MJPEG cameras (Ubuntu: libturbojpeg0-dev)
+find_path(TURBOJPEG_INCLUDE_DIR turbojpeg.h)
+find_library(TURBOJPEG_LIBRARY NAMES turbojpeg)
+if(TURBOJPEG_INCLUDE_DIR AND TURBOJPEG_LIBRARY)
+  message(STATUS "MJPEG input: enabled (${TURBOJPEG_LIBRARY})")
+  set(OBSCURA_HAVE_TURBOJPEG ON)
+else()
+  message(STATUS "MJPEG input: disabled (install libturbojpeg0-dev to enable)")
+  set(OBSCURA_HAVE_TURBOJPEG OFF)
+endif()
+
 # ---- shaders: GLSL -> SPIR-V, embedded into the binary as uint32 arrays
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp)
@@ -51,10 +62,16 @@ add_library(obscura_core STATIC
   src/frame_pipeline.cpp
   src/frame_source.cpp
   src/detector.cpp
-  src/reference.cpp)
+  src/reference.cpp
+  src/mjpeg.cpp)
 add_dependencies(obscura_core obscura_shaders)
 target_include_directories(obscura_core PUBLIC include PRIVATE ${SHADER_OUT_DIR})
 target_link_libraries(obscura_core PUBLIC Vulkan::Vulkan)
+if(OBSCURA_HAVE_TURBOJPEG)
+  target_compile_definitions(obscura_core PRIVATE OBSCURA_HAVE_TURBOJPEG)
+  target_include_directories(obscura_core PRIVATE ${TURBOJPEG_INCLUDE_DIR})
+  target_link_libraries(obscura_core PRIVATE ${TURBOJPEG_LIBRARY})
+endif()
 target_compile_options(obscura_core PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
 add_executable(obscura_rt src/main.cpp src/presenter.cpp)

@@ -16,6 +16,7 @@ Optional: `vulkan-tools` (`vulkaninfo`, used by `tools/device_report.sh`), `vulk
 
 ```bash
 sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev
+sudo apt-get install libturbojpeg0-dev   # optional: MJPEG cameras (720p/1080p on most webcams)
 ```
 
 OpenCV and GLM were dependencies of earlier versions and are no longer needed.
@@ -46,5 +47,5 @@ Tested on Ubuntu 25.10 with:
 
 - **`glfwInit failed`**: there is no display. Use `--headless`.
 - **`no suitable Vulkan device`**: run `vulkaninfo --summary`, then try `--device N` (see `--list-devices`).
-- **The camera opens at a smaller size than requested**: it probably offers that size only as MJPEG. `obscura_rt --list-formats /dev/video0` shows the YUYV sizes.
+- **The camera cannot deliver the requested size**: it probably offers that size only as MJPEG, and the build has no libturbojpeg. CMake prints `MJPEG input: enabled` or `disabled`; install `libturbojpeg0-dev` and re-run cmake. `obscura_rt --list-formats /dev/video0` shows every format and whether it is supported.
 - **`--validation` prints "not installed"**: install `vulkan-validationlayers`.

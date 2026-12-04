@@ -8,7 +8,7 @@
 
 ObscuraRT takes a camera feed, hides the sensitive regions of each frame on the GPU, and only then shows the frame, so raw pixels never have to leave the device. The motivation is privacy by design for camera systems that fall under KVKK/GDPR. ObscuraRT does not make a system compliant. Compliance is a legal assessment, not a software feature.
 
-> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam, raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **There is no ML detector yet**, so it hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. Person/face detection on ncnn's Vulkan backend is the next milestone. The status table below is the source of truth; if any other file disagrees, the table wins.
+> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam (YUYV or MJPEG), raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **There is no ML detector yet**, so it hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. Person/face detection on ncnn's Vulkan backend is the next milestone. The status table below is the source of truth; if any other file disagrees, the table wins.
 
 ## Status
 
@@ -23,11 +23,10 @@ Checked against the code on this branch on 4 Dec 2026.
 | Box hold (`--hold N`): keep a box N frames after the detector loses it | **Working, unit-tested** | `BoxHold` in `src/detector.cpp`; becomes useful once a model can miss frames |
 | Per-stage GPU timestamps → CSV, run summary (mean / p50 / p95 / p99) | **Working** | `vkCmdWriteTimestamp`; see [docs/MEASUREMENT.md](docs/MEASUREMENT.md) |
 | Window: GLFW + swapchain, blit, side-by-side debug view, box outlines | **Working** | `src/presenter.cpp` |
-| V4L2 webcam input (mmap streaming, driver timestamps) | **Working, YUYV only** | `src/frame_source.cpp`. MJPEG is not decoded, so cameras that offer 720p/1080p only as MJPEG are limited to their YUYV sizes (often 640×480). |
+| V4L2 webcam input (mmap streaming, driver timestamps) | **Working: YUYV, and MJPEG decoded on the CPU** | `src/frame_source.cpp`, `src/mjpeg.cpp`. MJPEG is decoded with libjpeg-turbo to YUYV, so the GPU path is the same; the decode is timed as its own column. Picked automatically when the camera has no YUYV mode at the requested size (`--pixfmt` overrides). Needs `libturbojpeg0-dev` at build time; without it the build still works, YUYV only. |
 | Raw YUYV file replay / recording (`--input file:`, `--record`), replay pacing (`--fps`) | **Working** | for benchmarks that must not depend on the camera |
 | GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml` |
 | Person / face detection (pluggable `Detector`, ncnn Vulkan backend) | **Planned (M3)** | The `Detector` interface exists (`include/detector.h`). **ncnn is not in the repo yet.** |
-| MJPEG camera input | Planned | needs `libturbojpeg0-dev` |
 | Video file output | Planned | |
 | Raspberry Pi 5 (V3DV) results | **Not measured yet** | |
 | Windows / macOS | Not supported | Linux-only (V4L2) |
@@ -66,7 +65,18 @@ Stage columns are p50 in ms. How to read these:
 - Compared with the first version of this pipeline (the same benchmark at 1080p, whole frame, pixelate), GPU total p50 fell from 0.623 to 0.496 ms on the RTX 4060 Laptop and from 1.845 to 1.151 ms on the 760M (p95 from 2.63 to 1.25 ms). Three changes did it: a workgroup-per-block shared-memory reduction, the convert pass writing the output image directly (no full-frame copy), and dispatching only the boxes' bounding rectangle. Both kernels are kept: one invocation per block is faster up to 8 px blocks, the workgroup kernel from 12 px up (measured with `--anon-kernel`).
 - **There is no detector in these numbers.** ML inference will be added as its own column, timed separately.
 
-**Live webcam (RTX 4060 Laptop, HP True Vision FHD, YUYV 640×480, whole frame pixelated):** the GPU total p50 was 0.43 ms. Capture→submit p50 was 24.6 ms, measured from the driver's buffer timestamp, which includes the camera's USB transfer and exposure. The camera delivered about 15 fps in that room, under its nominal 30. This was a 90-frame headless check, not a protocol run, and no frames were stored.
+**Live webcam (RTX 4060 Laptop, HP True Vision FHD, whole frame pixelated, 120 frames after 30 warm-up, headless, no frames stored):**
+
+| Camera format | MJPEG decode (CPU) p50 / p95 | GPU total p50 | Capture→submit p50 / p95 |
+|---|---:|---:|---:|
+| YUYV 640×480 | – | 0.649 ms | 28.2 / 28.4 ms |
+| MJPEG 1280×720 | 6.18 / 7.07 ms | 1.842 ms | 33.9 / 35.3 ms |
+| MJPEG 1920×1080 | 10.24 / 11.70 ms | 5.203 ms | 37.4 / 39.9 ms |
+
+- Capture→submit starts at the driver's buffer timestamp, which for this camera is the **start of exposure**. It therefore includes exposure, sensor readout and USB transfer, plus the MJPEG decode. It is not display latency.
+- The camera delivered about 15 fps in that room (nominal 30; auto exposure lengthens frames in dim light).
+- **GPU times in live runs are higher than in the table above because the GPU clocks down between frames at 15 fps.** The same synthetic 720p run paced to 15 fps (`--fps 15`) took 0.577 ms in the anonymize pass versus 0.057 ms unpaced. Live and benchmark numbers are not comparable; compare like with like.
+- These are short checks, not protocol runs.
 
 The Raspberry Pi 5 and the ncnn comparisons from the v2 plan are **not measured yet**.
 
@@ -76,7 +86,7 @@ Tested on Ubuntu 25.10 (kernel 6.17) with NVIDIA 580.196.11, Mesa 25.2.8 (RADV a
 
 ```bash
 # Ubuntu / Debian
-sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev
+sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev libturbojpeg0-dev  # libturbojpeg: optional, for MJPEG cameras
 git clone https://github.com/WlayerX/ObscuraRT.git && cd ObscuraRT
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
@@ -92,7 +102,8 @@ Shaders are compiled to SPIR-V by CMake and embedded in the binary. There are no
 ./build/obscura_rt --side-by-side --outline               # raw | anonymized, with boxes drawn
 ./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model yet)
 ./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:200,100,240,280 --mode fill
-./build/obscura_rt --list-formats /dev/video0             # what the camera can deliver as YUYV
+./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 # 720p webcam (MJPEG if the camera has no YUYV 720p)
+./build/obscura_rt --list-formats /dev/video0             # what the camera can deliver, and which formats are supported
 ./build/obscura_rt --headless --frames 1100 --warmup 100 --csv run.csv
 python3 tools/summarize.py run.csv
 ```
@@ -155,11 +166,11 @@ More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/
 |---|---|---|---|
 | M0 · Honest docs | 30 Nov 2026 | README, ROADMAP, BUILD and QUICKSTART agree with the code | ✅ |
 | M1 · Dispatch works | early Dec 2026 | staging → GPU, barriers, `vkCmdDispatch`, output in a window, GPU timestamps in a CSV | ✅ |
-| M2 · Real input | mid Dec 2026 | V4L2 mmap streaming, YUYV → RGB on the GPU, file replay for benchmarks | ✅ (YUYV only; MJPEG open) |
+| M2 · Real input | mid Dec 2026 | V4L2 mmap streaming, YUYV → RGB on the GPU, file replay for benchmarks | ✅ (YUYV, and MJPEG via CPU decode) |
 | M3 · Detection on the shared device | mid–late Dec 2026 | ncnn Vulkan backend behind `Detector` on the same `VkDevice` (YOLO26n person first, YuNet face if conversion works) | ⏳ next |
 | M4 · Region anonymization from detections | late Dec 2026 | boxes from the model drive the existing region pass; person mode, face mode if a model is ready | GPU side ✅, model ⏳ |
 | M5 · First measured demo | 31 Dec 2026 | results for the RTX 4060 and the Pi 5 with raw logs; demo clip; release v0.2.0 | ⏳ |
-| Later | 2027 | permissive default detector, temporal smoothing, MJPEG, video file output, Vulkan Video encode | |
+| Later | 2027 | permissive default detector, temporal smoothing, GPU MJPEG decode, video file output, Vulkan Video encode | |
 
 Dates are targets, not promises. Details: [ROADMAP.md](ROADMAP.md).
 
@@ -176,7 +187,7 @@ Open items for YuNet: convert it from ONNX to ncnn and check its accuracy after 
 
 ## Good first issues
 
-1. **MJPEG input.** Many webcams offer 720p and 1080p only as MJPEG. Decode on the CPU (libjpeg-turbo) as a first step, and time it as its own column.
+1. **Decode MJPEG off the capture thread.** Today the 1080p decode (about 10 ms) runs inline before the frame is submitted. A decode thread, or Vulkan-side Huffman/IDCT later, would take it off the critical path; measure capture→submit before and after.
 2. **On-screen HUD.** Stage times are currently shown only in the window title. Add a small bitmap-font overlay drawn by a compute pass.
 3. **Present timing.** If `VK_KHR_present_id` / `VK_KHR_present_wait` are available, add a "present completed" column.
 4. **Skip the staging copy on iGPUs.** On shared-memory devices the convert pass could read the host-visible staging buffer directly; measure whether that beats the copy.

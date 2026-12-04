@@ -5,6 +5,7 @@
 #include "detector.h"
 #include "frame_pipeline.h"
 #include "frame_source.h"
+#include "mjpeg.h"
 #include "reference.h"
 #include "vulkan_context.h"
 
@@ -212,6 +213,28 @@ int main(int argc, char** argv) {
                     ok &= b.x0 >= 0 && b.y0 >= 0 && b.x1 <= 320 && b.y1 <= 180 && (b.x0 % 2) == 0 && (b.x1 % 2) == 0;
             }
             check("test pattern subjects stay inside the frame on pixel-pair bounds", ok);
+        }
+
+        // MJPEG: encode a test-pattern frame as a 4:2:2 JPEG, decode it back to YUYV.
+        // Lossy, so the check is a mean absolute error bound plus a corrupt-input check.
+        if (mjpegSupported()) {
+            const uint32_t w = 320, h = 180;
+            TestPatternSource src(w, h);
+            FrameRef fr;
+            for (int i = 0; i < 7; ++i) src.next(fr);
+            MjpegDecoder codec;
+            std::vector<uint8_t> jpeg, back(size_t(w) * h * 2);
+            bool ok = codec.encodeYuyv(fr.data, w, h, 95, jpeg) && codec.decode(jpeg.data(), jpeg.size(), w, h, back.data());
+            double err = 0;
+            for (size_t i = 0; ok && i < back.size(); ++i) err += std::abs(int(back[i]) - int(fr.data[i]));
+            err /= double(back.size());
+            check("mjpeg round trip (q95, 4:2:2) mean abs error < 3", ok && err < 3.0,
+                  ok ? std::to_string(err) : codec.error());
+            std::vector<uint8_t> broken(jpeg.begin(), jpeg.begin() + 16);
+            check("mjpeg rejects a truncated header", !codec.decode(broken.data(), broken.size(), w, h, back.data()));
+            check("mjpeg rejects a size mismatch", !codec.decode(jpeg.data(), jpeg.size(), w * 2, h, back.data()));
+        } else {
+            std::printf("skip  mjpeg round trip (built without libturbojpeg)\n");
         }
 
         std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");

@@ -9,6 +9,7 @@ The file starts with `#` metadata lines: version, git revision, UTC date, device
 | Column | Clock | Meaning |
 |---|---|---|
 | `capture_ns` | CPU, CLOCK_MONOTONIC | V4L2: the driver's buffer timestamp (the source, start of exposure or end of frame, is printed in the input line). File/test input: the time the frame was handed out. |
+| `decode_ms` | CPU | MJPEG → YUYV decode (libjpeg-turbo, `TJFLAG_FASTDCT`) plus packing; empty for YUYV, file and test input. It happens after `capture_ns`, so it is included in the capture→submit latency. |
 | `wait_slot_ms` | CPU | time blocked until the previous GPU work of this frame slot finished |
 | `staging_copy_ms` | CPU | `memcpy` of the frame into the host-visible staging buffer |
 | `detect_ms` | CPU | detector time (trivial today; ncnn inference will be timed here) |
@@ -33,6 +34,7 @@ Warm-up frames are excluded. Percentiles use the nearest rank. `obscura_rt` prin
 
 - 100 warm-up frames, then 1000 measured frames (`tools/bench.sh`).
 - `tools/device_report.sh` saves kernel, CPU, power profile, GPU clocks and power state (`nvidia-smi`), `vulkaninfo --summary`, and on a Pi `vcgencmd get_throttled` / temperature, next to every result.
+- **GPU clock state changes GPU stage times.** A paced run (a camera at 15 fps, or `--fps 15`) lets the GPU clock down between frames: on the RTX 4060 Laptop the same 720p anonymize pass took 0.577 ms at 15 fps and 0.057 ms unpaced. Benchmark tables are unpaced; live-camera numbers are reported separately and are not compared with them.
 - To compare devices, use the same input: the synthetic pattern (as in the published results), or a recorded raw YUYV clip replayed with `--input file:`. That keeps camera limits out of pipeline cost. Live-camera runs are reported separately.
 - Each result says which anonymization mode it used (pixelate block size or fill) and what was hidden (whole frame or regions).
 - Test clips are recorded only with consenting participants, and are not published if they show identifiable people.
