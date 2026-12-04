@@ -16,7 +16,10 @@
 #include "stats.h"
 #include "vulkan_context.h"
 
+#include <time.h>
+
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -58,6 +61,7 @@ struct Options {
     bool loop = true;
     std::string detector;  // default depends on input
     int32_t pad = 0;
+    uint32_t hold = 0;
     AnonParams anon;
     bool side_by_side = false;
     std::string csv;
@@ -78,7 +82,7 @@ void usage() {
         "input\n"
         "  --input SPEC        test | file:PATH (raw YUYV) | v4l2:/dev/videoN     [test]\n"
         "  --res WxH           capture / frame size (width must be even)          [1280x720]\n"
-        "  --fps N             ask the camera for N fps (V4L2 only)\n"
+        "  --fps N             camera: ask for N fps; file/test: replay at N fps\n"
         "  --no-loop           stop at the end of a file instead of looping\n"
         "  --record PATH       append every input frame (raw YUYV) to PATH\n"
         "  --list-formats DEV  print the camera's pixel formats, sizes and frame rates\n"
@@ -89,10 +93,12 @@ void usage() {
         "                      There is no ML detector yet: 'full' hides the whole frame,\n"
         "                      'pattern' uses the test pattern's own subject rectangles.\n"
         "  --pad N             grow every box by N pixels                          [0]\n"
+        "  --hold N            keep a box N frames after the detector loses it     [0]\n"
         "  --mode M            pixelate | fill                                     [pixelate]\n"
         "  --block N           pixelation block size in pixels                     [16]\n"
         "  --fill R,G,B        fill colour, 0-255                                  [0,0,0]\n"
         "  --outline           draw box borders (debug view)\n"
+        "  --anon-kernel K     auto | serial | group (benchmarking; auto picks by block size)\n"
         "\n"
         "output\n"
         "  --headless          no window\n"
@@ -137,6 +143,7 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--record") o.record = val();
         else if (a == "--detector") o.detector = val();
         else if (a == "--pad") o.pad = std::stoi(val());
+        else if (a == "--hold") o.hold = uint32_t(std::stoul(val()));
         else if (a == "--mode") {
             std::string m = val();
             if (m == "pixelate") o.anon.mode = AnonMode::Pixelate;
@@ -150,6 +157,13 @@ std::optional<Options> parse(int argc, char** argv) {
             o.anon.fill = {r / 255.0f, g / 255.0f, b / 255.0f};
         }
         else if (a == "--outline") o.anon.outline = true;
+        else if (a == "--anon-kernel") {
+            std::string k = val();
+            if (k == "auto") o.anon.kernel = AnonKernel::Auto;
+            else if (k == "serial") o.anon.kernel = AnonKernel::Serial;
+            else if (k == "group") o.anon.kernel = AnonKernel::Group;
+            else throw std::runtime_error("bad --anon-kernel (auto | serial | group)");
+        }
         else if (a == "--headless") o.headless = true;
         else if (a == "--side-by-side") o.side_by_side = true;
         else if (a == "--present-mode") {
@@ -234,6 +248,9 @@ int run(const Options& o) {
     const uint32_t W = source->width(), H = source->height();
     if (W & 1u) throw std::runtime_error("source width must be even");
     auto detector = makeDetector(o.detector);
+    BoxHold hold(o.hold);
+    const uint64_t pace_ns = (o.fps > 0 && !source->live()) ? 1000000000ull / o.fps : 0;
+    uint64_t pace_start = 0;
 
     std::unique_ptr<Presenter> presenter;
     ContextOptions copts;
@@ -263,6 +280,8 @@ int run(const Options& o) {
               << VK_API_VERSION_PATCH(di.api_version) << ")\n"
               << "  input    : " << source->describe() << "\n"
               << "  detector : " << detector->name() << (o.pad ? " (pad " + std::to_string(o.pad) + " px)" : "")
+              << (o.hold ? " (hold " + std::to_string(o.hold) + " frames)" : "")
+              << (pace_ns ? " (paced to " + std::to_string(o.fps) + " fps)" : "")
               << "\n"
               << "  anonymize: " << modeName(o.anon.mode) << ", block " << o.anon.block << "\n"
               << "  output   : " << (presenter ? std::string("window, present mode ") + presenter->presentModeName()
@@ -303,6 +322,12 @@ int run(const Options& o) {
         }
 
         FrameRef fr;
+        if (pace_ns) {  // replay a file / pattern at a camera-like rate
+            if (frame == 0) pace_start = monotonicNs();
+            const uint64_t due = pace_start + frame * pace_ns;
+            timespec ts{time_t(due / 1000000000ull), long(due % 1000000000ull)};
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+        }
         if (!source->next(fr)) break;
 
         Row row;
@@ -320,6 +345,7 @@ int run(const Options& o) {
 
         FrameInfo info{fr.index, W, H, source->groundTruth()};
         detector->detect(info, boxes);
+        hold.apply(boxes);
         padAndClip(boxes, o.pad, W, H);
         uint64_t t3 = monotonicNs();
 
@@ -389,8 +415,8 @@ int run(const Options& o) {
         };
         std::printf("  %-34s %8s %8s %8s %8s\n", "[ms]", "mean", "p50", "p95", "p99");
         line("gpu upload", col([](const Row& r) { return r.gpu.valid ? r.gpu.upload_ms : kNaN; }));
-        line("gpu yuyv->rgba", col([](const Row& r) { return r.gpu.valid ? r.gpu.convert_ms : kNaN; }));
-        line("gpu anonymize (incl. image copy)", col([](const Row& r) { return r.gpu.valid ? r.gpu.anonymize_ms : kNaN; }));
+        line("gpu yuyv->rgba (raw + out)", col([](const Row& r) { return r.gpu.valid ? r.gpu.convert_ms : kNaN; }));
+        line("gpu anonymize", col([](const Row& r) { return r.gpu.valid ? r.gpu.anonymize_ms : kNaN; }));
         line("gpu output (blit/readback)", col([](const Row& r) { return r.gpu.valid ? r.gpu.output_ms : kNaN; }));
         line("gpu total", col([](const Row& r) { return r.gpu.valid ? r.gpu.total_ms : kNaN; }));
         line("cpu staging memcpy", col([](const Row& r) { return r.staging_copy_ms; }));
@@ -411,7 +437,8 @@ int run(const Options& o) {
           << VK_API_VERSION_PATCH(di.api_version) << "\n"
           << "# kernel: " << kernelRelease() << "\n"
           << "# input: " << source->describe() << "\n"
-          << "# detector: " << detector->name() << " | pad " << o.pad << "\n"
+          << "# detector: " << detector->name() << " | pad " << o.pad << " | hold " << o.hold << "\n"
+          << "# pacing_fps: " << (pace_ns ? std::to_string(o.fps) : std::string("none")) << "\n"
           << "# anonymize: " << modeName(o.anon.mode) << " | block " << o.anon.block << "\n"
           << "# output: " << (presenter ? std::string("window ") + presenter->presentModeName() : "headless")
           << (readback ? " + readback" : "") << "\n"

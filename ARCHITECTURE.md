@@ -8,10 +8,11 @@
 |---|---|
 | `include/vulkan_context.h`, `src/vulkan_context.cpp` | instance, optional validation, device choice (discrete > integrated > CPU, or `--device N`), one queue with graphics + compute (+ present), buffer/image/shader helpers, `monotonicNs()` |
 | `include/frame_pipeline.h`, `src/frame_pipeline.cpp` | per-frame GPU work: upload → YUYV→RGBA → anonymize, two frames in flight, timestamp queries, optional readback |
-| `shaders/yuyv_to_rgba.comp` | one invocation per pixel pair, BT.601 limited range |
-| `shaders/anonymize.comp` | one invocation per image-aligned block that intersects a box: block-average pixelation or solid fill, optional outlines |
+| `shaders/yuyv_to_rgba.comp` | one invocation per pixel pair, BT.601 limited range; writes both the raw and the output image, so the output starts as a copy of the frame without a separate copy pass |
+| `shaders/anonymize.comp` | one 16×16 workgroup per image-aligned block that intersects a box: shared-memory block average or solid fill, optional outlines |
+| `shaders/anonymize_serial.comp` | same result, one invocation per block; used for blocks ≤ 8 px where it is faster |
 | `include/frame_source.h`, `src/frame_source.cpp` | `TestPatternSource` (synthetic, with ground-truth boxes), `FileSource` (raw YUYV in memory), `V4l2Source` (mmap streaming, driver timestamps) |
-| `include/detector.h`, `src/detector.cpp` | `Detector` interface + `full`, `none`, `static`, `pattern` (oracle); `padAndClip` |
+| `include/detector.h`, `src/detector.cpp` | `Detector` interface + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `padAndClip` |
 | `include/presenter.h`, `src/presenter.cpp` | GLFW window, swapchain, `vkCmdBlitImage` to the swapchain (letterboxed, optional side by side), keys |
 | `src/main.cpp` | CLI, frame loop, CSV + summary |
 | `src/reference.cpp`, `tests/selftest.cpp` | CPU reference + GPU self-test |
@@ -24,11 +25,10 @@ CPU                                         GPU (one queue)
 source.next()            ── capture_ns
 pipe.acquireSlot(s)      ── wait for slot s's fence; collect its GPU timestamps
 memcpy → staging[s]
-detector.detect() → boxes → padAndClip → boxes SSBO[s]
+detector.detect() → boxes → BoxHold → padAndClip → boxes SSBO[s]
 pipe.record(s)  ───────────────────────────► batch 1: [ts0] copy staging→yuyv [ts1]
-                                                       convert dispatch       [ts2]
-                                                       copy rgba→out
-                                                       anonymize dispatch     [ts3]
+                                                       convert → rgba + out   [ts2]
+                                                       anonymize (bbox only)  [ts3]
 presenter.acquire(s)     ── vkAcquireNextImageKHR
 presenter.recordBlit()   ───────────────────────────► batch 2 (waits acquire semaphore):
 pipe.finish(s)                                         blit raw/out → swapchain, [readback] [ts4]
@@ -45,14 +45,16 @@ presenter.present()      ── vkQueuePresentKHR
 
 ### Anonymize pass
 
-`out` is first a `vkCmdCopyImage` of `rgba`. The dispatch grid is `ceil(W/block) × ceil(H/block)` invocations (8×8 workgroups). Each invocation:
-1. skips its block if no box intersects it;
-2. for pixelate, averages the whole block once (lazily);
-3. writes the average or the fill colour to `block ∩ box` for every intersecting box.
+`out` already holds the frame (the convert pass wrote it). Only the blocks covering the boxes' bounding rectangle are dispatched (`origin_x/origin_y` push constants). For each block:
+1. skip it if no box intersects it (a workgroup-uniform test);
+2. for pixelate, average the whole block: 256 invocations each sum a strided share, then a shared-memory tree reduction;
+3. write the average or the fill colour to every block pixel that lies inside any box.
+
+For blocks ≤ 8 px, `anonymize_serial.comp` does the same with one invocation per block, because a 16×16 workgroup would leave most lanes idle. The crossover was measured with `--anon-kernel serial|group` on both GPUs.
 
 Because the grid is aligned to the image rather than the box, a moving box reveals or hides whole blocks of a stable mosaic instead of a "swimming" one. Pixels outside every box keep the copied input, and the self-test checks that bit for bit.
 
-Known cost: one invocation reads `block²` texels serially. That is cheap on a discrete GPU but dominates on the Radeon 760M (see `bench/results`). A workgroup-per-block reduction is the planned fix.
+
 
 ## Detector integration (M3, planned)
 

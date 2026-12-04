@@ -42,6 +42,28 @@ public:
 ///   static:x,y,w,h[;x,y,w,h] fixed rectangles in pixels
 std::unique_ptr<Detector> makeDetector(const std::string& spec);
 
+/// Keeps a box alive for `hold` frames after the detector stops reporting it, so a
+/// single missed detection does not uncover a face for one frame. A new box is matched
+/// to a held one when their IoU is at least `min_iou`; the held box is then replaced.
+/// Privacy-first trade-off: a held box may cover a spot the person has just left.
+class BoxHold {
+public:
+    explicit BoxHold(uint32_t hold = 0, float min_iou = 0.3f) : hold_(hold), min_iou_(min_iou) {}
+    void apply(std::vector<Box>& boxes);
+    uint32_t hold() const { return hold_; }
+
+private:
+    struct Held {
+        Box box;
+        uint32_t missed = 0;
+    };
+    uint32_t hold_;
+    float min_iou_;
+    std::vector<Held> held_;
+};
+
+float iou(const Box& a, const Box& b);
+
 /// Grows each box by `pad` pixels and clips it to the frame; drops empty boxes.
 void padAndClip(std::vector<Box>& boxes, int32_t pad, uint32_t width, uint32_t height);
 

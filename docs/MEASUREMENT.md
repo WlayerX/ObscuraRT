@@ -16,8 +16,8 @@ The file starts with `#` metadata lines: version, git revision, UTC date, device
 | `capture_to_submit_ms` | CPU | `capture_ns` → `vkQueueSubmit` returned |
 | `capture_to_present_submit_ms` | CPU | `capture_ns` → `vkQueuePresentKHR` returned. This means **queued for presentation, not shown on screen.** It is not called "end-to-end" and is empty in headless runs. |
 | `gpu_upload_ms` | GPU timestamps | staging → device-local buffer copy |
-| `gpu_convert_ms` | GPU | YUYV → RGBA compute pass |
-| `gpu_anonymize_ms` | GPU | image copy + anonymize compute pass |
+| `gpu_convert_ms` | GPU | YUYV → RGBA compute pass (writes both the raw and the output image) |
+| `gpu_anonymize_ms` | GPU | anonymize compute pass (only the boxes' bounding rectangle) |
 | `gpu_output_ms` | GPU | blit to the swapchain and/or readback copy. With a window this batch waits on the swapchain-acquire semaphore, so it can include that wait. |
 | `gpu_total_ms` | GPU | first → last timestamp of the frame |
 | `boxes` | | boxes after padding and clipping |

@@ -103,6 +103,27 @@ void testCase(const VulkanContext& ctx, const char* name, uint32_t w, uint32_t h
     check((n + ": pixels outside boxes unchanged").c_str(), touched == 0, std::to_string(touched) + " changed");
 }
 
+/// Outline-only debug view: border pixels turn green, everything else is untouched.
+void testOutline(const VulkanContext& ctx, const char* name, const AnonParams& p) {
+    const uint32_t w = 120, h = 80;
+    const Box b{20, 10, 70, 50};
+    std::mt19937 rng(9);
+    std::vector<uint8_t> yuyv(size_t(w) * h * 2);
+    for (auto& v : yuyv) v = uint8_t(rng());
+    auto [raw, out] = runGpu(ctx, yuyv, w, h, {b}, p);
+    size_t bad = 0;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const int X = int(x), Y = int(y);
+            const bool inside = X >= b.x0 && X < b.x1 && Y >= b.y0 && Y < b.y1;
+            const bool border = inside && (X < b.x0 + 2 || X >= b.x1 - 2 || Y < b.y0 + 2 || Y >= b.y1 - 2);
+            const uint8_t* o = &out[(size_t(y) * w + x) * 4];
+            if (border) bad += !(o[0] < 40 && o[1] > 240 && o[2] < 70);
+            else bad += std::memcmp(o, &raw[(size_t(y) * w + x) * 4], 4) != 0;
+        }
+    check(name, bad == 0, std::to_string(bad) + " wrong pixels");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -116,24 +137,69 @@ int main(int argc, char** argv) {
         std::printf("ObscuraRT self-test on %s (%s, driver %s)\n", ctx.info().name.c_str(), ctx.info().type.c_str(),
                     ctx.info().driver.c_str());
 
-        AnonParams off;
-        off.enabled = false;
-        AnonParams pix;
-        pix.block = 8;
-        AnonParams pix_big;
-        pix_big.block = 32;
-        AnonParams fill;
-        fill.mode = AnonMode::Fill;
-        fill.fill = {0.2f, 0.4f, 0.6f};
+        // Every case runs on both anonymize kernels; they must give the same result.
+        for (AnonKernel kernel : {AnonKernel::Serial, AnonKernel::Group}) {
+            const std::string k = kernel == AnonKernel::Serial ? "[serial] " : "[group] ";
+            AnonParams off;
+            off.enabled = false;
+            AnonParams pix;
+            pix.block = 8;
+            AnonParams pix_big;
+            pix_big.block = 32;
+            AnonParams pix_odd;  // larger than one 16x16 workgroup, not a multiple of 16
+            pix_odd.block = 37;
+            AnonParams fill;
+            fill.mode = AnonMode::Fill;
+            fill.fill = {0.2f, 0.4f, 0.6f};
+            AnonParams outline_only;  // anonymization off, outlines on
+            outline_only.enabled = false;
+            outline_only.outline = true;
+            for (AnonParams* p : {&off, &pix, &pix_big, &pix_odd, &fill, &outline_only}) p->kernel = kernel;
 
-        testCase(ctx, "passthrough 64x48", 64, 48, {{0, 0, 64, 48}}, off, 1);
-        testCase(ctx, "full-frame pixelate 8px 256x144", 256, 144, {{0, 0, 256, 144}}, pix, 2);
-        testCase(ctx, "boxes pixelate 8px, unaligned edges", 200, 120, {{13, 7, 77, 59}, {150, 90, 260, 200}}, pix, 3);
-        testCase(ctx, "overlapping boxes pixelate 32px, odd height", 322, 181, {{10, 10, 120, 100}, {60, 40, 200, 170}},
-                 pix_big, 4);
-        testCase(ctx, "fill, boxes partly outside the frame", 160, 90, {{-20, -10, 40, 30}, {100, 50, 400, 400}}, fill,
-                 5);
-        testCase(ctx, "no boxes", 96, 64, {}, pix, 6);
+            testCase(ctx, (k + "passthrough 64x48").c_str(), 64, 48, {{0, 0, 64, 48}}, off, 1);
+            testCase(ctx, (k + "full-frame pixelate 8px 256x144").c_str(), 256, 144, {{0, 0, 256, 144}}, pix, 2);
+            testCase(ctx, (k + "boxes pixelate 8px, unaligned edges").c_str(), 200, 120,
+                     {{13, 7, 77, 59}, {150, 90, 260, 200}}, pix, 3);
+            testCase(ctx, (k + "overlapping boxes pixelate 32px, odd height").c_str(), 322, 181,
+                     {{10, 10, 120, 100}, {60, 40, 200, 170}}, pix_big, 4);
+            testCase(ctx, (k + "pixelate 37px blocks").c_str(), 300, 170, {{5, 9, 290, 160}}, pix_odd, 7);
+            testCase(ctx, (k + "fill, boxes partly outside the frame").c_str(), 160, 90,
+                     {{-20, -10, 40, 30}, {100, 50, 400, 400}}, fill, 5);
+            testCase(ctx, (k + "no boxes").c_str(), 96, 64, {}, pix, 6);
+            testOutline(ctx, (k + "outline only").c_str(), outline_only);
+        }
+
+        // BoxHold: a box survives exactly `hold` missed frames, and a re-detection resets it.
+        {
+            BoxHold hold(2);
+            const Box a{10, 10, 50, 50};
+            std::vector<Box> f;
+            f = {a};
+            hold.apply(f);
+            bool ok = f.size() == 1;
+            f = {};
+            hold.apply(f);
+            ok &= f.size() == 1;  // missed 1
+            f = {};
+            hold.apply(f);
+            ok &= f.size() == 1;  // missed 2
+            f = {};
+            hold.apply(f);
+            ok &= f.empty();  // dropped after 2 misses
+            check("box hold keeps a lost box for exactly N frames", ok);
+
+            BoxHold h2(1);
+            f = {a};
+            h2.apply(f);
+            f = {Box{12, 12, 52, 52}};  // moved a little: matches, no duplicate
+            h2.apply(f);
+            ok = f.size() == 1;
+            f = {Box{200, 200, 240, 240}};  // a different object: the old one is held one frame
+            h2.apply(f);
+            ok &= f.size() == 2;
+            check("box hold matches moved boxes by IoU and holds unmatched ones", ok);
+            check("iou of identical / disjoint boxes", iou(a, a) == 1.0f && iou(a, Box{60, 60, 70, 70}) == 0.0f);
+        }
 
         // Test-pattern subjects stay inside their reported boxes (the oracle is honest).
         {

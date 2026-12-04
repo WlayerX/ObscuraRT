@@ -23,6 +23,13 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Raw YUYV file replay (`--input file:`) and recording (`--record`) for camera-independent benchmarks
 - [x] `--list-formats` for checking what a camera can deliver
 - [ ] MJPEG input (many webcams offer 720p/1080p only as MJPEG)
+- [x] Replay pacing (`--fps` for file/test input)
+
+### Performance pass (Dec 2026)
+- [x] Workgroup-per-block anonymize kernel with shared-memory reduction; the serial kernel is kept for ≤ 8 px blocks (crossover measured on both GPUs)
+- [x] Convert pass writes the output image directly, so the full-frame `vkCmdCopyImage` is gone
+- [x] Anonymize dispatches only the boxes' bounding rectangle
+- Result at 1080p, whole frame pixelated, GPU total p50: RTX 4060 Laptop 0.623 → 0.496 ms, Radeon 760M 1.845 → 1.151 ms (logs in `bench/results/`)
 
 ## Next
 
@@ -36,7 +43,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 
 ### M4 · Region anonymization from detections (target: late Dec 2026)
 - The GPU side already exists and is tested (`anonymize.comp`). What's left is feeding it model boxes.
-- Box padding (`--pad`, done), then temporal hold: keep a box for N frames after a missed detection.
+- Box padding (`--pad`) and temporal hold (`--hold N`, IoU matching) are done and unit-tested; they need a real detector to be tuned.
 - Miss rate on a consented test clip: the share of sampled frames where a visible face is left uncovered, counted by hand.
 
 ### M5 · First measured demo (target: 31 Dec 2026)
@@ -46,7 +53,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 
 ## Later (2027)
 - Permissive default detector decided (licensing, see README)
-- Optimized anonymize pass (workgroup-per-block reduction), blur mode
+- Blur mode
 - Video file output, Vulkan Video encode
 - `VK_KHR_present_wait` "present completed" timing, calibrated CPU/GPU timestamps
 - Investigate importing V4L2 buffers directly (dma-buf → `VK_EXT_external_memory_dma_buf`) to remove the staging memcpy

@@ -30,6 +30,8 @@ public:
     virtual std::string describe() const = 0;
     /// Boxes the source knows to be "sensitive" (synthetic sources only).
     virtual const std::vector<Box>* groundTruth() const { return nullptr; }
+    /// True for cameras (they pace themselves); file and test sources run as fast as asked.
+    virtual bool live() const { return false; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
 
@@ -77,6 +79,7 @@ public:
     bool next(FrameRef& out) override;
     void release() override;
     std::string describe() const override;
+    bool live() const override { return true; }
     static void listFormats(const std::string& device);
 
 private:

@@ -18,7 +18,7 @@ You should see a moving test pattern: raw on the left, and on the right the same
 | Webcam, everything hidden | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480` |
 | Webcam, one fixed region filled | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:100,50,200,300 --mode fill` |
 | Record a raw clip for benchmarks | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --frames 300 --record clip.yuyv --headless` |
-| Replay it | `./build/obscura_rt --input file:clip.yuyv --res 640x480` |
+| Replay it at camera speed | `./build/obscura_rt --input file:clip.yuyv --res 640x480 --fps 30` |
 | Benchmark, CSV | `./build/obscura_rt --headless --frames 1100 --warmup 100 --csv run.csv && python3 tools/summarize.py run.csv` |
 | Full benchmark set for one device | `tools/bench.sh my-gpu-name [--device N]` |
 | Save a frame | `./build/obscura_rt --headless --frames 30 --dump out.ppm` |

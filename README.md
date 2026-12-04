@@ -19,14 +19,16 @@ Checked against the code on this branch on 4 Dec 2026.
 | Vulkan instance, device selection (prefers discrete, `--device N`), one graphics+compute(+present) queue | **Working** | `src/vulkan_context.cpp` |
 | Upload: host staging buffer → device-local buffer | **Working** | `src/frame_pipeline.cpp` |
 | YUYV → RGBA (BT.601 limited range) on the GPU | **Working, tested** | `shaders/yuyv_to_rgba.comp`; matches the CPU reference within ±1 per channel |
-| Region anonymization: pixelate (block average) / solid fill inside boxes | **Working, tested** | `shaders/anonymize.comp`; pixels outside boxes are bit-identical to the input |
+| Region anonymization: pixelate (block average) / solid fill inside boxes | **Working, tested** | `shaders/anonymize.comp` (one workgroup per block) and `anonymize_serial.comp` (≤ 8 px blocks), picked by block size; only the boxes' bounding rectangle is dispatched. Pixels outside boxes are bit-identical to the input. |
+| Box hold (`--hold N`): keep a box N frames after the detector loses it | **Working, unit-tested** | `BoxHold` in `src/detector.cpp`; becomes useful once a model can miss frames |
 | Per-stage GPU timestamps → CSV, run summary (mean / p50 / p95 / p99) | **Working** | `vkCmdWriteTimestamp`; see [docs/MEASUREMENT.md](docs/MEASUREMENT.md) |
 | Window: GLFW + swapchain, blit, side-by-side debug view, box outlines | **Working** | `src/presenter.cpp` |
 | V4L2 webcam input (mmap streaming, driver timestamps) | **Working, YUYV only** | `src/frame_source.cpp`. MJPEG is not decoded, so cameras that offer 720p/1080p only as MJPEG are limited to their YUYV sizes (often 640×480). |
-| Raw YUYV file replay / recording (`--input file:`, `--record`) | **Working** | for benchmarks that must not depend on the camera |
+| Raw YUYV file replay / recording (`--input file:`, `--record`), replay pacing (`--fps`) | **Working** | for benchmarks that must not depend on the camera |
 | GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml` |
 | Person / face detection (pluggable `Detector`, ncnn Vulkan backend) | **Planned (M3)** | The `Detector` interface exists (`include/detector.h`). **ncnn is not in the repo yet.** |
-| Temporal smoothing of boxes, video file output | Planned | |
+| MJPEG camera input | Planned | needs `libturbojpeg0-dev` |
+| Video file output | Planned | |
 | Raspberry Pi 5 (V3DV) results | **Not measured yet** | |
 | Windows / macOS | Not supported | Linux-only (V4L2) |
 
@@ -49,18 +51,19 @@ Headless, synthetic test pattern, 1000 frames after 100 warm-up frames, block 16
 
 | Device | Resolution | What's hidden | Upload | YUYV→RGBA | Anonymize | **GPU total p50 / p95** |
 |---|---|---|---:|---:|---:|---:|
-| RTX 4060 **Laptop** (NVIDIA 580.196.11) | 1280×720 | whole frame, pixelate | 0.149 | 0.009 | 0.129 | **0.289 / 0.296 ms** |
-| | 1920×1080 | whole frame, pixelate | 0.340 | 0.022 | 0.256 | **0.623 / 0.651 ms** |
-| | 1920×1080 | 3 regions, pixelate | 0.340 | 0.018 | 0.132 | **0.497 / 0.551 ms** |
-| | 1920×1080 | whole frame, fill | 0.336 | 0.024 | 0.208 | **0.571 / 0.592 ms** |
-| Radeon 760M iGPU (RADV, Mesa 25.2.8) | 1280×720 | whole frame, pixelate | 0.043 | 0.083 | 0.545 | **0.702 / 0.808 ms** |
-| | 1920×1080 | whole frame, pixelate | 0.107 | 0.196 | 1.497 | **1.845 / 2.629 ms** |
-| | 1920×1080 | 3 regions, pixelate | 0.111 | 0.221 | 0.820 | **1.194 / 1.639 ms** |
-| | 1920×1080 | whole frame, fill | 0.109 | 0.205 | 1.176 | **1.536 / 1.762 ms** |
+| RTX 4060 **Laptop** (NVIDIA 580.196.11) | 1280×720 | whole frame, pixelate | 0.149 | 0.016 | 0.057 | **0.225 / 0.226 ms** |
+| | 1920×1080 | whole frame, pixelate | 0.313 | 0.046 | 0.130 | **0.496 / 0.525 ms** |
+| | 1920×1080 | 3 regions, pixelate | 0.318 | 0.054 | 0.031 | **0.406 / 0.435 ms** |
+| | 1920×1080 | whole frame, fill | 0.337 | 0.051 | 0.046 | **0.437 / 0.464 ms** |
+| Radeon 760M iGPU (RADV, Mesa 25.2.8) | 1280×720 | whole frame, pixelate | 0.046 | 0.147 | 0.321 | **0.539 / 0.577 ms** |
+| | 1920×1080 | whole frame, pixelate | 0.110 | 0.351 | 0.676 | **1.151 / 1.245 ms** |
+| | 1920×1080 | 3 regions, pixelate | 0.113 | 0.379 | 0.157 | **0.666 / 0.749 ms** |
+| | 1920×1080 | whole frame, fill | 0.114 | 0.389 | 0.301 | **0.836 / 0.949 ms** |
 
 Stage columns are p50 in ms. How to read these:
 - They cover **GPU processing only**, not capture or display. Headless FPS in these runs (about 420 at 1080p) is capped by the CPU drawing the test pattern, so it is not a pipeline number.
-- On the discrete GPU, upload over PCIe is the largest stage. On the iGPU, upload is cheap (shared memory) and the anonymize pass dominates. That pass is the next optimization target (see good first issues).
+- On the discrete GPU, upload over PCIe is now roughly 60–80% of GPU time. On the iGPU, upload is cheap (shared memory); whole-frame pixelation and the convert pass (which writes two images) dominate.
+- Compared with the first version of this pipeline (the same benchmark at 1080p, whole frame, pixelate), GPU total p50 fell from 0.623 to 0.496 ms on the RTX 4060 Laptop and from 1.845 to 1.151 ms on the 760M (p95 from 2.63 to 1.25 ms). Three changes did it: a workgroup-per-block shared-memory reduction, the convert pass writing the output image directly (no full-frame copy), and dispatching only the boxes' bounding rectangle. Both kernels are kept: one invocation per block is faster up to 8 px blocks, the workgroup kernel from 12 px up (measured with `--anon-kernel`).
 - **There is no detector in these numbers.** ML inference will be added as its own column, timed separately.
 
 **Live webcam (RTX 4060 Laptop, HP True Vision FHD, YUYV 640×480, whole frame pixelated):** the GPU total p50 was 0.43 ms. Capture→submit p50 was 24.6 ms, measured from the driver's buffer timestamp, which includes the camera's USB transfer and exposure. The camera delivered about 15 fps in that room, under its nominal 30. This was a 90-frame headless check, not a protocol run, and no frames were stored.
@@ -120,7 +123,7 @@ flowchart LR
 
 - **Two frames in flight.** Every per-frame resource (staging, images, descriptor sets, command buffers, timestamp queries) is duplicated per slot, so frame N+1 is prepared while frame N runs on the GPU.
 - **Processing and output are separate batches** in one `vkQueueSubmit`. Waiting for a swapchain image therefore never shows up as "upload" time.
-- **The anonymize pass touches only blocks that intersect a box.** The output is first a `vkCmdCopyImage` of the input, then one invocation per image-aligned block averages or fills it. The cost follows the hidden area, and blocks don't "swim" as a box moves.
+- **The anonymize pass touches only blocks that intersect a box.** The convert pass writes the frame to both the raw and the output image. Anonymize then dispatches only over the boxes' bounding rectangle, and each image-aligned block is averaged (one workgroup, shared-memory reduction) or filled. The cost follows the hidden area, and blocks don't "swim" as a box moves.
 - **Pixels stay on the GPU** after upload. Nothing is read back unless you ask for `--dump`.
 
 More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/MEASUREMENT.md](docs/MEASUREMENT.md).
@@ -173,11 +176,11 @@ Open items for YuNet: convert it from ONNX to ncnn and check its accuracy after 
 
 ## Good first issues
 
-1. **Faster anonymize pass on iGPUs.** Today one invocation loops over a whole 16×16 block, and on the Radeon 760M this pass is 80% of GPU time at 1080p. Try one workgroup per block with a shared-memory reduction, then compare with `tools/bench.sh`.
-2. **MJPEG input.** Many webcams offer 720p and 1080p only as MJPEG. Decode on the CPU (libjpeg-turbo) as a first step, and time it as its own column.
-3. **On-screen HUD.** Stage times are currently shown only in the window title. Add a small bitmap-font overlay drawn by a compute pass.
-4. **`--fps` pacing for file replay**, so file runs can mimic a 30 fps camera.
-5. **Present timing.** If `VK_KHR_present_id` / `VK_KHR_present_wait` are available, add a "present completed" column.
+1. **MJPEG input.** Many webcams offer 720p and 1080p only as MJPEG. Decode on the CPU (libjpeg-turbo) as a first step, and time it as its own column.
+2. **On-screen HUD.** Stage times are currently shown only in the window title. Add a small bitmap-font overlay drawn by a compute pass.
+3. **Present timing.** If `VK_KHR_present_id` / `VK_KHR_present_wait` are available, add a "present completed" column.
+4. **Skip the staging copy on iGPUs.** On shared-memory devices the convert pass could read the host-visible staging buffer directly; measure whether that beats the copy.
+5. **Blur mode.** A separable box or Gaussian blur inside boxes, with a note on how reversible it is compared with fill.
 
 Issues and discussion are welcome now. **Pull requests can be merged only after the contributor agreement described under License exists.** See [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -19,7 +19,7 @@ find_package(glfw3 3.3 REQUIRED)
 
 # ---- shaders: GLSL -> SPIR-V, embedded into the binary as uint32 arrays
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp)
+set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp)
 set(SHADER_INCS)
 foreach(src ${SHADERS})
   get_filename_component(name ${src} NAME)
