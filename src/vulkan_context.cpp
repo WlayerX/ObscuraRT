@@ -199,23 +199,6 @@ VulkanContext::VulkanContext(const ContextOptions& opts) {
         if (!physical_device_) throw std::runtime_error("no suitable Vulkan device");
     }
 
-    VkPhysicalDeviceProperties props;
-    vkGetPhysicalDeviceProperties(physical_device_, &props);
-    vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
-    {
-        uint32_t qn = 0;
-        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qn, nullptr);
-        std::vector<VkQueueFamilyProperties> fams(qn);
-        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qn, fams.data());
-        info_.timestamp_valid_bits = fams[queue_family_].timestampValidBits;
-    }
-    info_.name = props.deviceName;
-    info_.driver = driverString(props);
-    info_.type = deviceTypeName(props.deviceType);
-    info_.api_version = props.apiVersion;
-    info_.vendor_id = props.vendorID;
-    info_.timestamp_period_ns = props.limits.timestampPeriod;
-
     // ---- logical device
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -233,6 +216,39 @@ VulkanContext::VulkanContext(const ContextOptions& opts) {
     dci.ppEnabledExtensionNames = dev_exts.data();
     VK_CHECK(vkCreateDevice(physical_device_, &dci, nullptr, &device_));
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    finishSetup();
+}
+
+VulkanContext::VulkanContext(const ExternalDevice& ext) : owns_device_(false) {
+    if (!ext.instance || !ext.physical_device || !ext.device || !ext.queue)
+        throw std::runtime_error("external Vulkan device is incomplete");
+    instance_ = ext.instance;
+    physical_device_ = ext.physical_device;
+    device_ = ext.device;
+    queue_ = ext.queue;
+    queue_family_ = ext.queue_family;
+    finishSetup();
+}
+
+void VulkanContext::finishSetup() {
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical_device_, &props);
+    vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
+    {
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> fams(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qn, fams.data());
+        if (queue_family_ >= qn) throw std::runtime_error("queue family index out of range");
+        info_.timestamp_valid_bits = fams[queue_family_].timestampValidBits;
+        info_.queue_flags = fams[queue_family_].queueFlags;
+    }
+    info_.name = props.deviceName;
+    info_.driver = driverString(props);
+    info_.type = deviceTypeName(props.deviceType);
+    info_.api_version = props.apiVersion;
+    info_.vendor_id = props.vendorID;
+    info_.timestamp_period_ns = props.limits.timestampPeriod;
 
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -241,6 +257,12 @@ VulkanContext::VulkanContext(const ContextOptions& opts) {
 }
 
 VulkanContext::~VulkanContext() {
+    if (!owns_device_) {
+        // Someone else (ncnn) owns the device and may still be using other queues on it.
+        if (queue_) vkQueueWaitIdle(queue_);
+        if (command_pool_) vkDestroyCommandPool(device_, command_pool_, nullptr);
+        return;
+    }
     if (device_) {
         vkDeviceWaitIdle(device_);
         vkDestroyCommandPool(device_, command_pool_, nullptr);

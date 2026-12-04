@@ -28,6 +28,23 @@ else()
   set(OBSCURA_HAVE_TURBOJPEG OFF)
 endif()
 
+# Optional: ncnn with Vulkan, for ML detectors on the shared device (M3).
+# Built from source into third_party/ncnn-install (see BUILD.md), or set ncnn_DIR.
+option(OBSCURA_WITH_NCNN "Use ncnn if found" ON)
+set(OBSCURA_HAVE_NCNN OFF)
+if(OBSCURA_WITH_NCNN)
+  find_package(ncnn CONFIG QUIET
+               HINTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ncnn-install/lib/cmake/ncnn")
+  if(ncnn_FOUND AND NCNN_VULKAN)
+    message(STATUS "ncnn: enabled (${ncnn_DIR}, Vulkan)")
+    set(OBSCURA_HAVE_NCNN ON)
+  elseif(ncnn_FOUND)
+    message(STATUS "ncnn: found without Vulkan support, not used (rebuild with -DNCNN_VULKAN=ON)")
+  else()
+    message(STATUS "ncnn: not found (optional; detectors disabled)")
+  endif()
+endif()
+
 # ---- shaders: GLSL -> SPIR-V, embedded into the binary as uint32 arrays
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp)
@@ -63,7 +80,9 @@ add_library(obscura_core STATIC
   src/frame_source.cpp
   src/detector.cpp
   src/reference.cpp
-  src/mjpeg.cpp)
+  src/mjpeg.cpp
+  src/ncnn_device.cpp
+  src/yunet_detector.cpp)
 add_dependencies(obscura_core obscura_shaders)
 target_include_directories(obscura_core PUBLIC include PRIVATE ${SHADER_OUT_DIR})
 target_link_libraries(obscura_core PUBLIC Vulkan::Vulkan)
@@ -71,6 +90,10 @@ if(OBSCURA_HAVE_TURBOJPEG)
   target_compile_definitions(obscura_core PRIVATE OBSCURA_HAVE_TURBOJPEG)
   target_include_directories(obscura_core PRIVATE ${TURBOJPEG_INCLUDE_DIR})
   target_link_libraries(obscura_core PRIVATE ${TURBOJPEG_LIBRARY})
+endif()
+if(OBSCURA_HAVE_NCNN)
+  target_compile_definitions(obscura_core PRIVATE OBSCURA_HAVE_NCNN)
+  target_link_libraries(obscura_core PRIVATE ncnn)
 endif()
 target_compile_options(obscura_core PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 

@@ -91,10 +91,11 @@ void usage() {
         "  --list-formats DEV  print the camera's pixel formats, sizes and frame rates\n"
         "\n"
         "what to hide\n"
-        "  --detector SPEC     full | none | pattern | static:x,y,w,h[;x,y,w,h...]\n"
+        "  --detector SPEC     full | none | pattern | static:x,y,w,h[;x,y,w,h...] | yunet[:opts]\n"
         "                      [pattern for --input test, otherwise full]\n"
-        "                      There is no ML detector yet: 'full' hides the whole frame,\n"
-        "                      'pattern' uses the test pattern's own subject rectangles.\n"
+        "                      'full' hides the whole frame, 'pattern' uses the test pattern's\n"
+        "                      own subject rectangles, 'yunet' detects faces (ncnn; options\n"
+        "                      model=DIR, gpu=N|cpu, fp16=0|1, score=0.6, nms=0.3)\n"
         "  --pad N             grow every box by N pixels                          [0]\n"
         "  --hold N            keep a box N frames after the detector loses it     [0]\n"
         "  --mode M            pixelate | fill                                     [pixelate]\n"
@@ -234,7 +235,8 @@ struct Row {
     double wait_slot_ms = kNaN;       // CPU blocked until the frame slot's previous GPU work finished
     double staging_copy_ms = kNaN;    // memcpy of the captured frame into the staging buffer
     double decode_ms = kNaN;          // MJPEG decode on the CPU (empty for uncompressed input)
-    double detect_ms = kNaN;          // detector (no ML backend yet: trivial)
+    double detect_ms = kNaN;          // detector, total (CPU wall clock)
+    double det_pre_ms = kNaN, det_infer_ms = kNaN, det_post_ms = kNaN;  // ML detector breakdown
     double record_submit_ms = kNaN;   // command recording + vkQueueSubmit
     double capture_to_submit_ms = kNaN;
     double capture_to_present_submit_ms = kNaN;  // capture timestamp -> vkQueuePresentKHR returned
@@ -353,13 +355,18 @@ int run(const Options& o) {
         std::memcpy(pipe.staging(slot), fr.data, pipe.frameBytes());
         uint64_t t2 = monotonicNs();
         if (recording) recording.write(reinterpret_cast<const char*>(fr.data), std::streamsize(fr.size));
-        source->release();
 
-        FrameInfo info{fr.index, W, H, source->groundTruth()};
+        // The detector reads the frame on the CPU, so the camera buffer goes back after it.
+        FrameInfo info{fr.index, W, H, source->groundTruth(), fr.data};
         detector->detect(info, boxes);
+        source->release();
         hold.apply(boxes);
         padAndClip(boxes, o.pad, W, H);
         uint64_t t3 = monotonicNs();
+        const DetectTimings dt = detector->lastTimings();
+        if (dt.pre_ms >= 0) row.det_pre_ms = dt.pre_ms;
+        if (dt.infer_ms >= 0) row.det_infer_ms = dt.infer_ms;
+        if (dt.post_ms >= 0) row.det_post_ms = dt.post_ms;
 
         VkCommandBuffer out_cmd = pipe.record(slot, frame, boxes, anon);
         bool show = presenter && presenter->acquire(slot);
@@ -433,6 +440,10 @@ int run(const Options& o) {
         line("gpu total", col([](const Row& r) { return r.gpu.valid ? r.gpu.total_ms : kNaN; }));
         line("cpu mjpeg decode", col([](const Row& r) { return r.decode_ms; }));
         line("cpu staging memcpy", col([](const Row& r) { return r.staging_copy_ms; }));
+        line("cpu detect (total)", col([](const Row& r) { return r.detect_ms; }));
+        line("  detect: preprocess", col([](const Row& r) { return r.det_pre_ms; }));
+        line("  detect: inference", col([](const Row& r) { return r.det_infer_ms; }));
+        line("  detect: decode + nms", col([](const Row& r) { return r.det_post_ms; }));
         line("cpu record + submit", col([](const Row& r) { return r.record_submit_ms; }));
         line("capture -> submit", col([](const Row& r) { return r.capture_to_submit_ms; }));
         line("capture -> present submit", col([](const Row& r) { return r.capture_to_present_submit_ms; }));
@@ -459,13 +470,14 @@ int run(const Options& o) {
           << (readback ? " + readback" : "") << "\n"
           << "# warmup_frames: " << o.warmup << "\n"
           << "# gpu_timestamps: " << (pipe.timestampsSupported() ? "yes" : "no") << "\n"
-          << "frame,capture_ns,decode_ms,wait_slot_ms,staging_copy_ms,detect_ms,record_submit_ms,capture_to_submit_ms,"
+          << "frame,capture_ns,decode_ms,wait_slot_ms,staging_copy_ms,detect_ms,det_pre_ms,det_infer_ms,det_post_ms,record_submit_ms,capture_to_submit_ms,"
              "capture_to_present_submit_ms,gpu_upload_ms,gpu_convert_ms,gpu_anonymize_ms,gpu_output_ms,"
              "gpu_total_ms,boxes,presented\n";
         for (const Row& r : rows) {
             auto g = [&](double v) { return r.gpu.valid ? f3(v) : std::string(); };
             f << r.frame << ',' << r.capture_ns << ',' << f3(r.decode_ms) << ',' << f3(r.wait_slot_ms) << ',' << f3(r.staging_copy_ms) << ','
-              << f3(r.detect_ms) << ',' << f3(r.record_submit_ms) << ',' << f3(r.capture_to_submit_ms) << ','
+              << f3(r.detect_ms) << ',' << f3(r.det_pre_ms) << ',' << f3(r.det_infer_ms) << ','
+              << f3(r.det_post_ms) << ',' << f3(r.record_submit_ms) << ',' << f3(r.capture_to_submit_ms) << ','
               << f3(r.capture_to_present_submit_ms) << ',' << g(r.gpu.upload_ms) << ',' << g(r.gpu.convert_ms)
               << ',' << g(r.gpu.anonymize_ms) << ',' << g(r.gpu.output_ms) << ',' << g(r.gpu.total_ms) << ','
               << r.boxes << ',' << (r.presented ? 1 : 0) << '\n';

@@ -51,6 +51,8 @@ std::unique_ptr<Detector> makeDetector(const std::string& spec) {
     if (spec == "full") return std::make_unique<FullFrameDetector>();
     if (spec == "none") return std::make_unique<NoneDetector>();
     if (spec == "pattern") return std::make_unique<PatternOracle>();
+    if (spec == "yunet") return makeYunetDetector("");
+    if (spec.rfind("yunet:", 0) == 0) return makeYunetDetector(spec.substr(6));
     if (spec.rfind("static:", 0) == 0) {
         std::vector<Box> boxes;
         std::stringstream all(spec.substr(7));
@@ -67,7 +69,7 @@ std::unique_ptr<Detector> makeDetector(const std::string& spec) {
         if (boxes.empty()) throw std::runtime_error("static: needs at least one box");
         return std::make_unique<StaticDetector>(std::move(boxes));
     }
-    throw std::runtime_error("unknown --detector '" + spec + "' (use full, none, pattern or static:x,y,w,h)");
+    throw std::runtime_error("unknown --detector '" + spec + "' (use full, none, pattern, static:x,y,w,h or yunet)");
 }
 
 float iou(const Box& a, const Box& b) {

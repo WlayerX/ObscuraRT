@@ -8,7 +8,7 @@
 
 ObscuraRT takes a camera feed, hides the sensitive regions of each frame on the GPU, and only then shows the frame, so raw pixels never have to leave the device. The motivation is privacy by design for camera systems that fall under KVKK/GDPR. ObscuraRT does not make a system compliant. Compliance is a legal assessment, not a software feature.
 
-> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam (YUYV or MJPEG), raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **There is no ML detector yet**, so it hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. Person/face detection on ncnn's Vulkan backend is the next milestone. The status table below is the source of truth; if any other file disagrees, the table wins.
+> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam (YUYV or MJPEG), raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **Face detection works as a first version**: YuNet on ncnn (Vulkan or CPU) finds faces and only those boxes are hidden. It is optional (ncnn and the model are fetched by scripts), slower than it should be, and checked live with one person so far, not on a benchmark. Without it, ObscuraRT hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. The status table below is the source of truth; if any other file disagrees, the table wins.
 
 ## Status
 
@@ -26,7 +26,8 @@ Checked against the code on this branch on 4 Dec 2026.
 | V4L2 webcam input (mmap streaming, driver timestamps) | **Working: YUYV, and MJPEG decoded on the CPU** | `src/frame_source.cpp`, `src/mjpeg.cpp`. MJPEG is decoded with libjpeg-turbo to YUYV, so the GPU path is the same; the decode is timed as its own column. Picked automatically when the camera has no YUYV mode at the requested size (`--pixfmt` overrides). Needs `libturbojpeg0-dev` at build time; without it the build still works, YUYV only. |
 | Raw YUYV file replay / recording (`--input file:`, `--record`), replay pacing (`--fps`) | **Working** | for benchmarks that must not depend on the camera |
 | GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml` |
-| Person / face detection (pluggable `Detector`, ncnn Vulkan backend) | **Planned (M3)** | The `Detector` interface exists (`include/detector.h`). **ncnn is not in the repo yet.** |
+| Face detection: YuNet on ncnn (`--detector yunet`) | **Working, first version (M3)** | `src/yunet_detector.cpp`. Optional: `tools/build_ncnn.sh` + `tools/get_yunet.sh`. The converted model matches onnxruntime within 1e-4 (fp32). Live: one face found in every frame, and no false box on 300 test-pattern frames (see below). **Not an accuracy benchmark.** Preprocessing is on the CPU and ncnn runs on its own `VkDevice`; sharing ObscuraRT's device works headless in the self-test (`--ncnn-device N`) but is not used by the app yet. |
+| Person detection (YOLO26n, AGPL) | Planned, optional | |
 | Video file output | Planned | |
 | Raspberry Pi 5 (V3DV) results | **Not measured yet** | |
 | Windows / macOS | Not supported | Linux-only (V4L2) |
@@ -35,7 +36,8 @@ Checked against the code on this branch on 4 Dec 2026.
 
 | `--detector` | What gets hidden | Use |
 |---|---|---|
-| `full` *(default for camera/file input)* | the whole frame | privacy-safe default while there is no model |
+| `full` *(default for camera/file input)* | the whole frame | privacy-safe default, needs no model |
+| `yunet[:gpu=N,fp16=0,score=0.6]` | faces found by YuNet (ncnn) | face anonymization; misses are possible, so combine with `--hold` and `--pad` |
 | `static:x,y,w,h;...` | fixed rectangles | e.g. a door or a desk in a fixed camera view |
 | `pattern` *(default for `--input test`)* | the test pattern's own moving subjects. This is an oracle for testing region anonymization, **not a detector**. | development and benchmarks |
 | `none` | nothing | debugging only |
@@ -63,7 +65,7 @@ Stage columns are p50 in ms. How to read these:
 - They cover **GPU processing only**, not capture or display. Headless FPS in these runs (about 420 at 1080p) is capped by the CPU drawing the test pattern, so it is not a pipeline number.
 - On the discrete GPU, upload over PCIe is now roughly 60–80% of GPU time. On the iGPU, upload is cheap (shared memory); whole-frame pixelation and the convert pass (which writes two images) dominate.
 - Compared with the first version of this pipeline (the same benchmark at 1080p, whole frame, pixelate), GPU total p50 fell from 0.623 to 0.496 ms on the RTX 4060 Laptop and from 1.845 to 1.151 ms on the 760M (p95 from 2.63 to 1.25 ms). Three changes did it: a workgroup-per-block shared-memory reduction, the convert pass writing the output image directly (no full-frame copy), and dispatching only the boxes' bounding rectangle. Both kernels are kept: one invocation per block is faster up to 8 px blocks, the workgroup kernel from 12 px up (measured with `--anon-kernel`).
-- **There is no detector in these numbers.** ML inference will be added as its own column, timed separately.
+- **There is no detector in these numbers.** Detection is timed separately (`detect_ms` and its breakdown in the CSV).
 
 **Live webcam (RTX 4060 Laptop, HP True Vision FHD, whole frame pixelated, 120 frames after 30 warm-up, headless, no frames stored):**
 
@@ -77,6 +79,19 @@ Stage columns are p50 in ms. How to read these:
 - The camera delivered about 15 fps in that room (nominal 30; auto exposure lengthens frames in dim light).
 - **GPU times in live runs are higher than in the table above because the GPU clocks down between frames at 15 fps.** The same synthetic 720p run paced to 15 fps (`--fps 15`) took 0.577 ms in the anonymize pass versus 0.057 ms unpaced. Live and benchmark numbers are not comparable; compare like with like.
 - These are short checks, not protocol runs.
+
+**Live face detection (YuNet, `--detector yunet`, MJPEG 1280×720, one person in front of the laptop camera, headless, 90–120 measured frames per run, no frames stored):**
+
+| Detector runs on | Precision | Faces found | Preprocess p50 | Inference p50 | Detect total p50 | Capture→submit p50 |
+|---|---|---|---:|---:|---:|---:|
+| RTX 4060 Laptop (ncnn Vulkan) | fp16 | 1 in 120/120 frames | 2.72 ms | 9.97 ms | 12.65 ms | 44.4 ms |
+| RTX 4060 Laptop (ncnn Vulkan) | fp32 | 1 in 90/90 | 1.98 ms | 10.57 ms | 12.75 ms | 44.6 ms |
+| Radeon 760M (ncnn Vulkan) | fp16 | 1 in 90/90 | 2.41 ms | 6.27 ms | 8.74 ms | 41.8 ms |
+| CPU (ncnn, Ryzen 5 7640HS) | – | 1 in 90/90 | 2.08 ms | 9.96 ms | 12.08 ms | 45.4 ms |
+
+- On the synthetic test pattern (no faces) YuNet reported no box in 300 frames.
+- **Inference is far slower than it should be.** On the RTX it is no faster than the CPU. At 15 fps the GPU clocks down between frames (an unpaced test-pattern run measured 3.3 ms for the whole detect step), and every frame uploads a 640×640 fp32 input from the CPU. Moving preprocessing to the GPU and sharing the device are the next steps; until then these numbers describe this first version only.
+- With faces only, the anonymize pass is cheaper: 0.125 ms p50 instead of 0.577 ms for the whole frame (same run conditions).
 
 The Raspberry Pi 5 and the ncnn comparisons from the v2 plan are **not measured yet**.
 
@@ -100,7 +115,8 @@ Shaders are compiled to SPIR-V by CMake and embedded in the binary. There are no
 ```bash
 ./build/obscura_rt                                        # test pattern in a window, subjects pixelated
 ./build/obscura_rt --side-by-side --outline               # raw | anonymized, with boxes drawn
-./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model yet)
+./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model needed)
+./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 --detector yunet --hold 3 --pad 16 --outline  # faces only (ncnn)
 ./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:200,100,240,280 --mode fill
 ./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 # 720p webcam (MJPEG if the camera has no YUYV 720p)
 ./build/obscura_rt --list-formats /dev/video0             # what the camera can deliver, and which formats are supported
@@ -174,16 +190,16 @@ More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/
 
 Dates are targets, not promises. Details: [ROADMAP.md](ROADMAP.md).
 
-### Detector backends (planned)
+### Detector backends
 
-The pipeline talks to a small `Detector` interface (`include/detector.h`). Each model will be a separate backend running on ncnn's Vulkan backend. Models keep their own licenses, so the choice of backend matters:
+The pipeline talks to a small `Detector` interface (`include/detector.h`). Each model is a separate backend on ncnn (Vulkan or CPU). Models keep their own licenses, so the choice of backend matters:
 
 | Backend | Detects | Model license | Role |
 |---|---|---|---|
 | Ultralytics YOLO26n (`format=ncnn`) | person (COCO); faces only with a face-trained checkpoint | AGPL-3.0 or Ultralytics Enterprise | optional backend for the AGPL build |
-| YuNet (OpenCV Zoo) | faces | MIT (model folder); training code BSD-3-Clause | candidate permissive default (under evaluation) |
+| YuNet (OpenCV Zoo, `2023mar`) | faces | MIT (model folder); training code BSD-3-Clause | **integrated** as `--detector yunet`; candidate permissive default |
 
-Open items for YuNet: convert it from ONNX to ncnn and check its accuracy after conversion. Separately, check whether the WIDER FACE training data affects commercial use of the weights. The main technical risk is ncnn creating the `VkDevice` while ObscuraRT builds its own pipelines on it (`ncnn::VulkanDevice::vkdevice()`, `acquire_queue()`), so that will be validated first.
+YuNet converts to ncnn without loss (outputs match onnxruntime within 1e-4 in fp32). Still open: an accuracy check on a labelled face set, and whether the WIDER FACE training data affects commercial use of the weights. The main technical risk was ncnn creating the `VkDevice` while ObscuraRT builds its own pipelines on it (`ncnn::VulkanDevice::vkdevice()`, `acquire_queue()`). That now works headless; the window path does not yet (see the M3 notes in [ROADMAP.md](ROADMAP.md)).
 
 ## Good first issues
 

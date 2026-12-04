@@ -6,12 +6,14 @@
 #include "frame_pipeline.h"
 #include "frame_source.h"
 #include "mjpeg.h"
+#include "ncnn_device.h"
 #include "reference.h"
 #include "vulkan_context.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -130,13 +132,36 @@ void testOutline(const VulkanContext& ctx, const char* name, const AnonParams& p
 int main(int argc, char** argv) {
     try {
         ContextOptions opts;
+        int ncnn_gpu = -1;  // --ncnn-device N: run everything on ncnn's VkDevice
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) opts.device_index = std::atoi(argv[++i]);
+            if (std::strcmp(argv[i], "--ncnn-device") == 0 && i + 1 < argc) ncnn_gpu = std::atoi(argv[++i]);
             if (std::strcmp(argv[i], "--validation") == 0) opts.validation = true;
         }
-        VulkanContext ctx(opts);
+        NcnnDevice nd;
+        std::unique_ptr<VulkanContext> ctx_owner;
+        if (ncnn_gpu >= 0) {
+            nd = ncnnOpenDevice(ncnn_gpu);
+            ExternalDevice ext;
+            ext.instance = static_cast<VkInstance>(nd.instance);
+            ext.physical_device = static_cast<VkPhysicalDevice>(nd.physical_device);
+            ext.device = static_cast<VkDevice>(nd.device);
+            ext.queue = static_cast<VkQueue>(nd.queue);
+            ext.queue_family = nd.queue_family;
+            ctx_owner = std::make_unique<VulkanContext>(ext);
+        } else {
+            ctx_owner = std::make_unique<VulkanContext>(opts);
+        }
+        VulkanContext& ctx = *ctx_owner;
         std::printf("ObscuraRT self-test on %s (%s, driver %s)\n", ctx.info().name.c_str(), ctx.info().type.c_str(),
                     ctx.info().driver.c_str());
+        if (ncnn_gpu >= 0) {
+            const VkQueueFlags f = ctx.info().queue_flags;
+            std::printf("  on ncnn's VkDevice: queue family %u (%s%s%s), %u queues, ObscuraRT took one\n",
+                        nd.queue_family, (f & VK_QUEUE_GRAPHICS_BIT) ? "graphics+" : "no graphics, ",
+                        (f & VK_QUEUE_COMPUTE_BIT) ? "compute" : "no compute",
+                        (f & VK_QUEUE_TRANSFER_BIT) ? "+transfer" : "", nd.queue_count);
+        }
 
         // Every case runs on both anonymize kernels; they must give the same result.
         for (AnonKernel kernel : {AnonKernel::Serial, AnonKernel::Group}) {
@@ -237,7 +262,23 @@ int main(int argc, char** argv) {
             std::printf("skip  mjpeg round trip (built without libturbojpeg)\n");
         }
 
+        // ncnn on the same device: run a network while ObscuraRT's pipelines and memory
+        // are alive on it, then check that ObscuraRT still works afterwards.
+        if (ncnn_gpu >= 0) {
+            double ms = 0;
+            const double diff = ncnnSelfCheck(ncnn_gpu, 50, &ms);
+            check("ncnn conv3x3+relu on the shared device matches ncnn on the CPU (max abs diff < 1e-3)",
+                  diff >= 0 && diff < 1e-3, diff < 0 ? "ncnn error" : "diff " + std::to_string(diff));
+            AnonParams pix;
+            pix.block = 8;
+            testCase(ctx, "after ncnn: boxes pixelate 8px", 200, 120, {{13, 7, 77, 59}}, pix, 8);
+        } else if (ncnnSupported()) {
+            std::printf("note  ncnn is built in; run with --ncnn-device N to test the shared device\n");
+        }
+
         std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");
+        ctx_owner.reset();  // before ncnn destroys the device
+        if (ncnn_gpu >= 0) ncnnCloseDevice(nd);
         return g_failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "error: %s\n", e.what());

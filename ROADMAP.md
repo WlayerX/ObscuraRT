@@ -35,10 +35,16 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 ## Next
 
 ### M3 · Detection on the shared device (target: mid–late Dec 2026)
-- ncnn as a dependency (BSD-3-Clause), built with Vulkan.
-- **First, validate the main risk:** build ObscuraRT's pipelines on the `VkDevice` that ncnn creates (`ncnn::VulkanDevice::vkdevice()`, `acquire_queue()`). If that can't be made to work, the fallback is two devices with a GPU→CPU→GPU hop for the small input tensor only.
+- [x] ncnn as an optional dependency (BSD-3-Clause, release 20261020), built with Vulkan by `tools/build_ncnn.sh`
+- [x] **Main risk validated (headless):** ObscuraRT's pipelines run on the `VkDevice` that ncnn creates, on a queue taken with `acquire_queue()`, next to an ncnn network on the same device. `obscura_selftest --ncnn-device N` passes on the RTX 4060 Laptop and the Radeon 760M with validation layers and no validation errors.
+- [ ] **Windowed mode on the shared device is blocked by two facts about ncnn's device:** it creates only a compute-only queue family on both GPUs here (no graphics queue, so no `vkCmdBlitImage` to the swapchain), and its instance has no X11/Wayland surface extension, so GLFW cannot make a surface on it. Options: (a) headless/recording on the shared device, window on ObscuraRT's own device with a small CPU hop for the model input; (b) an upstream ncnn change to accept an external `VkInstance`/`VkDevice` or extra extensions; (c) write the swapchain from a compute pass (still needs (b) for the surface).
 - Preprocess on the GPU: RGBA → model input (resize/letterbox) as another compute pass.
-- `NcnnDetector : Detector`, with YOLO26n person first. YuNet face if the ONNX → ncnn conversion keeps its accuracy.
+- [x] YuNet (OpenCV Zoo `face_detection_yunet_2023mar.onnx`, MIT) converts to ncnn with pnnx 20261020 (`tools/get_yunet.sh`, fp32 weights, fixed 640×640 input). On a synthetic 640×640 input, all 12 outputs match onnxruntime 1.32 within 1e-4 on the ncnn CPU and on the RTX 4060 Laptop in fp32. With fp16 arithmetic (RTX 4060, Radeon 760M) the face score differs by at most 0.0045. **Not yet checked on images with real faces** (the synthetic input has none, so `obj` is about 0 everywhere).
+- [x] `--detector yunet`: YuNet on ncnn (Vulkan or CPU), CPU preprocessing (YUYV → BGR letterbox, nearest), one command buffer for all 12 outputs, CPU decode + NMS. Live: one face in every frame on all four device/precision runs; no box on 300 test-pattern frames.
+- [ ] Preprocess on the GPU, and use the shared device in the app (headless first), so the model input never goes through the CPU.
+- [ ] Accuracy check on a public face set with known boxes (license to be checked first), not only a live demo.
+- [ ] YOLO26n person as an optional AGPL backend.
+- [ ] Profile YuNet inference: live at 15 fps it is about 10 ms p50 on the RTX 4060 Laptop (no faster than the CPU) and 6.3 ms on the 760M; an unpaced run is about 3 ms. Suspects: GPU clock-down between frames, the 640×640 fp32 upload, per-layer dispatch overhead (about 97 layers).
 - Box decode on the CPU on the small output tensor; frame pixels are not read back.
 - Inference timed on the CPU around ncnn's `extract()` (ncnn records its own command buffers), as its own CSV column.
 

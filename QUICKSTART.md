@@ -17,6 +17,7 @@ You should see a moving test pattern: raw on the left, and on the right the same
 | What can my webcam deliver? | `./build/obscura_rt --list-formats /dev/video0` |
 | Webcam, everything hidden | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480` |
 | Webcam at 720p (MJPEG if needed) | `./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720` |
+| Webcam, faces only (after the ncnn + YuNet setup) | `./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 --detector yunet --hold 3 --pad 16` |
 | Webcam, one fixed region filled | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:100,50,200,300 --mode fill` |
 | Record a raw clip for benchmarks | `./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --frames 300 --record clip.yuyv --headless` |
 | Replay it at camera speed | `./build/obscura_rt --input file:clip.yuyv --res 640x480 --fps 30` |
@@ -35,4 +36,4 @@ You should see a moving test pattern: raw on the left, and on the right the same
 | S | side-by-side raw / anonymized |
 | Q / Esc | quit |
 
-There is **no ML detector yet** (it is milestone M3). With a camera, the default `--detector full` hides the whole frame. Only film people who agreed to it, and don't publish raw frames.
+With a camera, the default `--detector full` hides the whole frame. Face-only anonymization needs ncnn and the YuNet model (`tools/build_ncnn.sh`, `tools/get_yunet.sh`, re-run CMake), then `--detector yunet`. A detector can miss a face, so use `--hold` and `--pad` with it. Only film people who agreed to it, and don't publish raw frames.

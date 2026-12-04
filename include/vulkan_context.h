@@ -56,13 +56,26 @@ struct DeviceInfo {
     uint32_t vendor_id = 0;
     float timestamp_period_ns = 0.0f;  // ns per timestamp tick
     uint32_t timestamp_valid_bits = 0;  // 0 => no timestamps on our queue
+    VkQueueFlags queue_flags = 0;       // of the queue family we submit to
+};
+
+/// Handles of a device created by someone else (e.g. ncnn). The context does not
+/// destroy the device or instance; it only creates its own command pool on `queue_family`.
+struct ExternalDevice {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;  // must not be used by anyone else while the context lives
+    uint32_t queue_family = UINT32_MAX;
 };
 
 /// Vulkan instance, physical/logical device and one queue that supports
 /// graphics + compute (+ present when a window is used). Owns a command pool.
+/// Can also wrap an external device (headless only: its queue may lack graphics).
 class VulkanContext {
 public:
     explicit VulkanContext(const ContextOptions& opts);
+    explicit VulkanContext(const ExternalDevice& ext);
     ~VulkanContext();
     VulkanContext(const VulkanContext&) = delete;
     VulkanContext& operator=(const VulkanContext&) = delete;
@@ -76,6 +89,7 @@ public:
     uint32_t queueFamily() const { return queue_family_; }
     VkCommandPool commandPool() const { return command_pool_; }
     const DeviceInfo& info() const { return info_; }
+    bool ownsDevice() const { return owns_device_; }
 
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible,
                         bool prefer_cached = false) const;
@@ -104,6 +118,9 @@ private:
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem_props_{};
     DeviceInfo info_;
+    bool owns_device_ = true;
+
+    void finishSetup();  // device info, memory properties, command pool
 
     uint32_t findMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required,
                             VkMemoryPropertyFlags preferred) const;

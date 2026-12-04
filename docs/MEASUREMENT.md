@@ -12,7 +12,8 @@ The file starts with `#` metadata lines: version, git revision, UTC date, device
 | `decode_ms` | CPU | MJPEG → YUYV decode (libjpeg-turbo, `TJFLAG_FASTDCT`) plus packing; empty for YUYV, file and test input. It happens after `capture_ns`, so it is included in the capture→submit latency. |
 | `wait_slot_ms` | CPU | time blocked until the previous GPU work of this frame slot finished |
 | `staging_copy_ms` | CPU | `memcpy` of the frame into the host-visible staging buffer |
-| `detect_ms` | CPU | detector time (trivial today; ncnn inference will be timed here) |
+| `detect_ms` | CPU | detector time, total (trivial for `full`/`static`/`pattern`) |
+| `det_pre_ms`, `det_infer_ms`, `det_post_ms` | CPU | ML detector breakdown: frame → model input (CPU), ncnn inference including upload/download when on the GPU, output decode + NMS. Empty for rule-based detectors. ncnn's GPU work is not in the `gpu_*` columns: it runs in ncnn's own command buffers. |
 | `record_submit_ms` | CPU | command recording, `vkAcquireNextImageKHR` (with a window) and `vkQueueSubmit`. With FIFO present this includes waiting for vsync. |
 | `capture_to_submit_ms` | CPU | `capture_ns` → `vkQueueSubmit` returned |
 | `capture_to_present_submit_ms` | CPU | `capture_ns` → `vkQueuePresentKHR` returned. This means **queued for presentation, not shown on screen.** It is not called "end-to-end" and is empty in headless runs. |
