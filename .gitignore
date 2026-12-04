@@ -51,3 +51,7 @@ __pycache__/
 # Local captures and dumps (may show people)
 *.yuyv
 *.ppm
+
+# Downloaded dependencies (ncnn source/build/install), models
+third_party/
+models/

@@ -1,4 +1,4 @@
-ObscuraRT 0.2.0-dev (7c90f2e-dirty)
+ObscuraRT 0.2.0-dev (5acca1f-dirty)
   device   : AMD Radeon 760M Graphics (RADV PHOENIX) (integrated, driver 25.2.8, Vulkan 1.4.318)
   input    : test pattern 1920x1080 (3 moving subjects)
   detector : pattern-oracle
@@ -8,13 +8,13 @@ ObscuraRT 0.2.0-dev (7c90f2e-dirty)
 
 frames: 1100 total, 1000 measured (warm-up 100)
   [ms]                                   mean      p50      p95      p99
-  gpu upload                            0.114    0.111    0.128    0.141   (n=1000)
-  gpu yuyv->rgba                        0.222    0.218    0.254    0.268   (n=1000)
-  gpu anonymize (incl. image copy)      0.629    0.597    0.839    0.884   (n=1000)
-  gpu output (blit/readback)            0.034    0.034    0.041    0.045   (n=1000)
-  gpu total                             0.998    0.971    1.209    1.262   (n=1000)
-  cpu staging memcpy                    0.109    0.099    0.159    0.231   (n=1000)
-  cpu record + submit                   0.040    0.035    0.078    0.114   (n=1000)
-  capture -> submit                     0.153    0.138    0.247    0.372   (n=1000)
-  fps (submitted frames / wall time): 417.6
+  gpu upload                            0.114    0.113    0.125    0.140   (n=1000)
+  gpu yuyv->rgba (raw + out)            0.377    0.378    0.439    0.477   (n=1000)
+  gpu anonymize                         0.129    0.138    0.169    0.178   (n=1000)
+  gpu output (blit/readback)            0.029    0.031    0.037    0.039   (n=1000)
+  gpu total                             0.650    0.641    0.743    0.791   (n=1000)
+  cpu staging memcpy                    0.112    0.104    0.156    0.226   (n=1000)
+  cpu record + submit                   0.034    0.032    0.053    0.088   (n=1000)
+  capture -> submit                     0.150    0.140    0.209    0.328   (n=1000)
+  fps (submitted frames / wall time): 420.3
 wrote /home/wlayerx/Development/cv/obscurart/bench/results/radeon-760m-igpu/1920x1080-fill-regions.csv

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 
 namespace obscura {
 
@@ -18,13 +19,16 @@ const uint32_t kConvertSpv[] = {
 const uint32_t kAnonymizeSpv[] = {
 #include "anonymize.comp.spv.inc"
 };
+const uint32_t kAnonymizeSerialSpv[] = {
+#include "anonymize_serial.comp.spv.inc"
+};
 
 struct ConvertPC {
     uint32_t width, height;
 };
 
 struct AnonPC {
-    uint32_t width, height, box_count, mode, block, flags, pad0, pad1;
+    uint32_t width, height, box_count, mode, block, flags, origin_x, origin_y;
     float fill[4];
 };
 static_assert(sizeof(AnonPC) == 48, "push constant layout must match anonymize.comp");
@@ -99,6 +103,7 @@ FramePipeline::~FramePipeline() {
     vkDestroyDescriptorPool(dev, pool_, nullptr);
     vkDestroyPipeline(dev, convert_pipe_, nullptr);
     vkDestroyPipeline(dev, anon_pipe_, nullptr);
+    vkDestroyPipeline(dev, anon_serial_pipe_, nullptr);
     vkDestroyPipelineLayout(dev, convert_layout_, nullptr);
     vkDestroyPipelineLayout(dev, anon_layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, convert_dsl_, nullptr);
@@ -126,7 +131,8 @@ void FramePipeline::createPipelines() {
         VK_CHECK(vkCreateDescriptorSetLayout(dev, &ci, nullptr, &dsl));
         return dsl;
     };
-    convert_dsl_ = makeDsl({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+    convert_dsl_ = makeDsl(
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
     anon_dsl_ = makeDsl(
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
 
@@ -159,10 +165,11 @@ void FramePipeline::createPipelines() {
     };
     convert_pipe_ = makePipeline(kConvertSpv, sizeof(kConvertSpv), convert_layout_);
     anon_pipe_ = makePipeline(kAnonymizeSpv, sizeof(kAnonymizeSpv), anon_layout_);
+    anon_serial_pipe_ = makePipeline(kAnonymizeSerialSpv, sizeof(kAnonymizeSerialSpv), anon_layout_);
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kFramesInFlight},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 3 * kFramesInFlight},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * kFramesInFlight},
     };
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = 2 * kFramesInFlight;
@@ -217,11 +224,12 @@ void FramePipeline::createSlot(uint32_t i) {
     VkWriteDescriptorSet writes[] = {
         write(s.convert_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &yuyv_info, nullptr),
         write(s.convert_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &rgba_info),
+        write(s.convert_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &out_info),
         write(s.anon_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &rgba_info),
         write(s.anon_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &out_info),
         write(s.anon_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &box_info, nullptr),
     };
-    vkUpdateDescriptorSets(dev, 5, writes, 0, nullptr);
+    vkUpdateDescriptorSets(dev, uint32_t(std::size(writes)), writes, 0, nullptr);
 
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = ctx_.commandPool();
@@ -313,20 +321,12 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
     vkCmdDispatch(cmd, divUp(width_ / 2, 16), divUp(height_, 16), 1);
     if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries_, q0 + 2);
 
-    // 3. out = copy(rgba), then anonymize the blocks that touch a box.
-    memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
-    VkImageCopy ic{};
-    ic.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    ic.dstSubresource = ic.srcSubresource;
-    ic.extent = {width_, height_, 1};
-    vkCmdCopyImage(cmd, s.rgba.image, VK_IMAGE_LAYOUT_GENERAL, s.out.image, VK_IMAGE_LAYOUT_GENERAL, 1, &ic);
-
+    // 3. The convert pass wrote the frame to both `rgba` and `out`, so `out` already holds
+    //    the input; anonymize only overwrites the blocks that touch a box.
     const bool run_anon = (params.enabled && box_count > 0) || params.outline;
     if (run_anon) {
-        memoryBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         const uint32_t block = std::clamp<uint32_t>(params.block, 1, 256);
         AnonPC apc{};
         apc.width = width_;
@@ -339,17 +339,36 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
         apc.fill[1] = params.fill[1];
         apc.fill[2] = params.fill[2];
         apc.fill[3] = 1.0f;
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, anon_pipe_);
+        const bool serial = params.kernel == AnonKernel::Serial ||
+                            (params.kernel == AnonKernel::Auto && block <= kSerialMaxBlock);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, serial ? anon_serial_pipe_ : anon_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, anon_layout_, 0, 1, &s.anon_set, 0, nullptr);
-        vkCmdPushConstants(cmd, anon_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof apc, &apc);
-        vkCmdDispatch(cmd, divUp(divUp(width_, block), 8), divUp(divUp(height_, block), 8), 1);
+        // Dispatch only the blocks covering the boxes' bounding rectangle.
+        int32_t x0 = int32_t(width_), y0 = int32_t(height_), x1 = 0, y1 = 0;
+        for (uint32_t i = 0; i < box_count; ++i) {
+            x0 = std::min(x0, boxes[i].x0);
+            y0 = std::min(y0, boxes[i].y0);
+            x1 = std::max(x1, boxes[i].x1);
+            y1 = std::max(y1, boxes[i].y1);
+        }
+        const uint32_t bx0 = uint32_t(std::max(x0, 0)) / block, by0 = uint32_t(std::max(y0, 0)) / block;
+        const uint32_t bx1 = divUp(uint32_t(std::clamp<int32_t>(x1, 0, int32_t(width_))), block);
+        const uint32_t by1 = divUp(uint32_t(std::clamp<int32_t>(y1, 0, int32_t(height_))), block);
+        if (bx1 > bx0 && by1 > by0) {
+            apc.origin_x = bx0;
+            apc.origin_y = by0;
+            vkCmdPushConstants(cmd, anon_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof apc, &apc);
+            if (serial)  // one invocation per block, 8x8 per workgroup
+                vkCmdDispatch(cmd, divUp(bx1 - bx0, 8), divUp(by1 - by0, 8), 1);
+            else  // one 16x16 workgroup per block, shared-memory reduction
+                vkCmdDispatch(cmd, bx1 - bx0, by1 - by0, 1);
+        }
     }
     if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries_, q0 + 3);
 
     // Make `out` (and `rgba`) readable by whatever is recorded next (blit / readback).
-    memoryBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                  VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_ACCESS_TRANSFER_READ_BIT);
+    memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     VK_CHECK(vkEndCommandBuffer(cmd));
 
     // Second command buffer: output (blit to swapchain and/or readback). It is a separate

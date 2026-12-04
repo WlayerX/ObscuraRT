@@ -5,6 +5,7 @@
 #pragma once
 
 #include "detector.h"
+#include "mjpeg.h"
 
 #include <cstdint>
 #include <memory>
@@ -20,6 +21,7 @@ struct FrameRef {
     size_t size = 0;
     uint64_t capture_ns = 0;  // CLOCK_MONOTONIC; for V4L2 this is the driver's buffer timestamp
     uint64_t index = 0;
+    double decode_ms = -1.0;  // CPU time to decode a compressed frame (MJPEG); -1 if not compressed
 };
 
 class FrameSource {
@@ -30,6 +32,8 @@ public:
     virtual std::string describe() const = 0;
     /// Boxes the source knows to be "sensitive" (synthetic sources only).
     virtual const std::vector<Box>* groundTruth() const { return nullptr; }
+    /// True for cameras (they pace themselves); file and test sources run as fast as asked.
+    virtual bool live() const { return false; }
     uint32_t width() const { return width_; }
     uint32_t height() const { return height_; }
 
@@ -69,14 +73,20 @@ private:
     uint64_t index_ = 0;
 };
 
-/// V4L2 capture with memory-mapped streaming buffers (YUYV only).
+/// Camera pixel format: auto picks YUYV when the camera offers the requested size
+/// as YUYV, otherwise MJPEG if it offers the size as MJPEG (and the build has libturbojpeg).
+enum class PixFmt { Auto, Yuyv, Mjpeg };
+
+/// V4L2 capture with memory-mapped streaming buffers. YUYV frames are handed out in
+/// place; MJPEG frames are decoded on the CPU (libjpeg-turbo) into a YUYV buffer.
 class V4l2Source : public FrameSource {
 public:
-    V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32_t fps);
+    V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32_t fps, PixFmt fmt = PixFmt::Auto);
     ~V4l2Source() override;
     bool next(FrameRef& out) override;
     void release() override;
     std::string describe() const override;
+    bool live() const override { return true; }
     static void listFormats(const std::string& device);
 
 private:
@@ -90,12 +100,16 @@ private:
     std::vector<MappedBuffer> buffers_;
     int dequeued_ = -1;
     uint32_t fps_num_ = 0, fps_den_ = 0;
-    std::string ts_source_ = "unknown";  // start or end of exposure, as reported by the driver
+    std::string ts_source_ = "not known until the first frame";  // start or end of exposure, as reported by the driver
+    bool mjpeg_ = false;
+    MjpegDecoder decoder_;
+    std::vector<uint8_t> decoded_;  // YUYV frame decoded from MJPEG
+    uint64_t corrupt_ = 0;          // MJPEG frames dropped because they did not decode
     uint64_t index_ = 0;
 };
 
 /// Parses "test", "file:PATH", "v4l2:/dev/videoN" (or a bare /dev/videoN).
 std::unique_ptr<FrameSource> makeSource(const std::string& spec, uint32_t w, uint32_t h, uint32_t fps,
-                                        bool loop);
+                                        bool loop, PixFmt pixfmt = PixFmt::Auto);
 
 }  // namespace obscura

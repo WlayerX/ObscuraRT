@@ -1,5 +1,5 @@
 # ObscuraRT device report
-date_utc: 2026-12-04T12:46:55Z
+date_utc: 2026-12-04T13:02:02Z
 kernel: Linux 6.17.0-41-generic x86_64 GNU/Linux
 os: Ubuntu 25.10
 cpu: AMD Ryzen 5 7640HS w/ Radeon 760M Graphics
@@ -10,4 +10,4 @@ cpu_governor: powersave
 
 ## nvidia-smi
 name, driver_version, pstate, power.draw [W], power.limit [W], temperature.gpu, clocks.current.graphics [MHz], clocks.current.memory [MHz], memory.used [MiB], memory.total [MiB]
-NVIDIA GeForce RTX 4060 Laptop GPU, 580.196.11, P0, 19.97 W, [N/A], 47, 2250 MHz, 8001 MHz, 13 MiB, 8188 MiB
+NVIDIA GeForce RTX 4060 Laptop GPU, 580.196.11, P8, 1.68 W, [N/A], 46, 210 MHz, 405 MHz, 123 MiB, 8188 MiB

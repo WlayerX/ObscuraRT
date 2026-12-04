@@ -51,6 +51,8 @@ std::unique_ptr<Detector> makeDetector(const std::string& spec) {
     if (spec == "full") return std::make_unique<FullFrameDetector>();
     if (spec == "none") return std::make_unique<NoneDetector>();
     if (spec == "pattern") return std::make_unique<PatternOracle>();
+    if (spec == "yunet") return makeYunetDetector("");
+    if (spec.rfind("yunet:", 0) == 0) return makeYunetDetector(spec.substr(6));
     if (spec.rfind("static:", 0) == 0) {
         std::vector<Box> boxes;
         std::stringstream all(spec.substr(7));
@@ -67,7 +69,38 @@ std::unique_ptr<Detector> makeDetector(const std::string& spec) {
         if (boxes.empty()) throw std::runtime_error("static: needs at least one box");
         return std::make_unique<StaticDetector>(std::move(boxes));
     }
-    throw std::runtime_error("unknown --detector '" + spec + "' (use full, none, pattern or static:x,y,w,h)");
+    throw std::runtime_error("unknown --detector '" + spec + "' (use full, none, pattern, static:x,y,w,h or yunet)");
+}
+
+float iou(const Box& a, const Box& b) {
+    const int64_t ix = std::max(0, std::min(a.x1, b.x1) - std::max(a.x0, b.x0));
+    const int64_t iy = std::max(0, std::min(a.y1, b.y1) - std::max(a.y0, b.y0));
+    const int64_t inter = ix * iy;
+    const int64_t area_a = int64_t(a.x1 - a.x0) * (a.y1 - a.y0);
+    const int64_t area_b = int64_t(b.x1 - b.x0) * (b.y1 - b.y0);
+    const int64_t uni = area_a + area_b - inter;
+    return uni > 0 ? float(double(inter) / double(uni)) : 0.0f;
+}
+
+void BoxHold::apply(std::vector<Box>& boxes) {
+    if (hold_ == 0) return;
+    const size_t detected = boxes.size();
+    std::vector<bool> matched(held_.size(), false);
+    for (const Box& b : boxes) {
+        for (size_t i = 0; i < held_.size(); ++i)
+            if (!matched[i] && iou(b, held_[i].box) >= min_iou_) {
+                matched[i] = true;
+                break;
+            }
+    }
+    std::vector<Held> next;
+    for (size_t i = 0; i < held_.size(); ++i)
+        if (!matched[i] && held_[i].missed + 1 <= hold_) {
+            next.push_back({held_[i].box, held_[i].missed + 1});
+            boxes.push_back(held_[i].box);  // still hidden although not detected this frame
+        }
+    for (size_t i = 0; i < detected; ++i) next.push_back({boxes[i], 0});  // fresh detections
+    held_ = std::move(next);
 }
 
 void padAndClip(std::vector<Box>& boxes, int32_t pad, uint32_t width, uint32_t height) {

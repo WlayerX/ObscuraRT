@@ -136,7 +136,22 @@ static int xioctl(int fd, unsigned long req, void* arg) {
     return r;
 }
 
-V4l2Source::V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32_t fps) : device_(device) {
+static bool offersSize(int fd, uint32_t pixfmt, uint32_t w, uint32_t h) {
+    v4l2_frmsizeenum fs{};
+    fs.pixel_format = pixfmt;
+    for (fs.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0; ++fs.index) {
+        if (fs.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
+            if (fs.discrete.width == w && fs.discrete.height == h) return true;
+        } else {  // stepwise / continuous
+            return w >= fs.stepwise.min_width && w <= fs.stepwise.max_width && h >= fs.stepwise.min_height &&
+                   h <= fs.stepwise.max_height;
+        }
+    }
+    return false;
+}
+
+V4l2Source::V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32_t fps, PixFmt want)
+    : device_(device) {
     fd_ = open(device.c_str(), O_RDWR | O_NONBLOCK);
     if (fd_ < 0) throw std::runtime_error("cannot open " + device + ": " + std::strerror(errno));
 
@@ -147,19 +162,30 @@ V4l2Source::V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32
     if (!(caps & V4L2_CAP_VIDEO_CAPTURE)) throw std::runtime_error(device + " is not a video capture device");
     if (!(caps & V4L2_CAP_STREAMING)) throw std::runtime_error(device + " does not support streaming I/O");
 
+    if (want == PixFmt::Mjpeg && !mjpegSupported())
+        throw std::runtime_error("MJPEG requested but this build has no libturbojpeg (install libturbojpeg0-dev)");
+    if (want == PixFmt::Auto)
+        want = (!offersSize(fd_, V4L2_PIX_FMT_YUYV, w, h) && mjpegSupported() && offersSize(fd_, V4L2_PIX_FMT_MJPEG, w, h))
+                   ? PixFmt::Mjpeg
+                   : PixFmt::Yuyv;
+    mjpeg_ = want == PixFmt::Mjpeg;
+    const uint32_t pixfmt = mjpeg_ ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV;
+
     v4l2_format fmt{};
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
     fmt.fmt.pix.width = w;
     fmt.fmt.pix.height = h;
-    fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV;
+    fmt.fmt.pix.pixelformat = pixfmt;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
     if (xioctl(fd_, VIDIOC_S_FMT, &fmt) < 0) throw std::runtime_error(device + ": VIDIOC_S_FMT failed");
-    if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_YUYV)
-        throw std::runtime_error(device + " cannot deliver YUYV (MJPEG-only cameras are not supported yet)");
-    if (fmt.fmt.pix.bytesperline != fmt.fmt.pix.width * 2)
+    if (fmt.fmt.pix.pixelformat != pixfmt)
+        throw std::runtime_error(device + std::string(" cannot deliver ") + (mjpeg_ ? "MJPEG" : "YUYV"));
+    if (!mjpeg_ && fmt.fmt.pix.bytesperline != fmt.fmt.pix.width * 2)
         throw std::runtime_error(device + ": padded rows (bytesperline != width*2) are not supported yet");
+    if (fmt.fmt.pix.width & 1u) throw std::runtime_error(device + ": odd frame width is not supported");
     width_ = fmt.fmt.pix.width;
     height_ = fmt.fmt.pix.height;
+    if (mjpeg_) decoded_.resize(size_t(width_) * height_ * 2);
     if (width_ != w || height_ != h)
         std::cerr << "[input] camera chose " << width_ << "x" << height_ << " instead of " << w << "x" << h << "\n";
 
@@ -211,7 +237,8 @@ V4l2Source::~V4l2Source() {
 
 std::string V4l2Source::describe() const {
     std::ostringstream s;
-    s << "V4L2 " << device_ << " (" << card_ << ") " << width_ << "x" << height_ << " YUYV";
+    s << "V4L2 " << device_ << " (" << card_ << ") " << width_ << "x" << height_
+      << (mjpeg_ ? " MJPEG (decoded on CPU, libjpeg-turbo)" : " YUYV");
     if (fps_den_) s << " @ " << double(fps_num_) / fps_den_ << " fps";
     s << ", " << buffers_.size() << " mmap buffers, timestamp " << ts_source_;
     return s.str();
@@ -235,23 +262,41 @@ bool V4l2Source::next(FrameRef& out) {
             std::cerr << "[input] VIDIOC_DQBUF: " << std::strerror(errno) << "\n";
             return false;
         }
-        if (b.flags & V4L2_BUF_FLAG_ERROR || b.bytesused < size_t(width_) * height_ * 2) {
+        const size_t need = mjpeg_ ? 2 : size_t(width_) * height_ * 2;
+        if (b.flags & V4L2_BUF_FLAG_ERROR || b.bytesused < need) {
             xioctl(fd_, VIDIOC_QBUF, &b);  // drop corrupted/short frame
             continue;
         }
-        dequeued_ = int(b.index);
+        // Read timestamp and flags now: VIDIOC_QBUF below (MJPEG path) rewrites `b`.
         const bool mono = (b.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        const uint32_t ts_src = b.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+        const uint64_t capture_ns = mono ? uint64_t(b.timestamp.tv_sec) * 1000000000ull +
+                                               uint64_t(b.timestamp.tv_usec) * 1000ull
+                                         : monotonicNs();
+        double decode_ms = -1.0;
+        if (mjpeg_) {
+            const uint64_t t0 = monotonicNs();
+            const bool ok = decoder_.decode(static_cast<const uint8_t*>(buffers_[b.index].ptr), b.bytesused, width_,
+                                            height_, decoded_.data());
+            decode_ms = double(monotonicNs() - t0) * 1e-6;
+            xioctl(fd_, VIDIOC_QBUF, &b);  // decoded into our own buffer: hand the camera buffer back now
+            if (!ok) {
+                if (corrupt_++ < 3) std::cerr << "[input] dropped MJPEG frame: " << decoder_.error() << "\n";
+                continue;
+            }
+        } else {
+            dequeued_ = int(b.index);
+        }
         if (index_ == 0) {
             if (!mono) std::cerr << "[input] warning: driver timestamps are not CLOCK_MONOTONIC; using dequeue time\n";
-            const uint32_t src = b.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
             ts_source_ = !mono ? "dequeue time"
-                         : src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE ? "start of exposure (driver)"
-                                                               : "end of frame (driver)";
+                         : ts_src == V4L2_BUF_FLAG_TSTAMP_SRC_SOE ? "start of exposure (driver)"
+                                                                  : "end of frame (driver)";
         }
-        out.capture_ns = mono ? uint64_t(b.timestamp.tv_sec) * 1000000000ull + uint64_t(b.timestamp.tv_usec) * 1000ull
-                              : monotonicNs();
-        out.data = static_cast<const uint8_t*>(buffers_[b.index].ptr);
+        out.capture_ns = capture_ns;
+        out.data = mjpeg_ ? decoded_.data() : static_cast<const uint8_t*>(buffers_[b.index].ptr);
         out.size = size_t(width_) * height_ * 2;
+        out.decode_ms = decode_ms;
         out.index = index_++;
         return true;
     }
@@ -276,7 +321,10 @@ void V4l2Source::listFormats(const std::string& device) {
         const uint32_t f = fd_desc.pixelformat;
         std::printf("%c%c%c%c  %s%s\n", f & 0xff, (f >> 8) & 0xff, (f >> 16) & 0xff, (f >> 24) & 0xff,
                     reinterpret_cast<const char*>(fd_desc.description),
-                    f == V4L2_PIX_FMT_YUYV ? "  (supported by ObscuraRT)" : "");
+                    f == V4L2_PIX_FMT_YUYV    ? "  (supported)"
+                    : f == V4L2_PIX_FMT_MJPEG ? (mjpegSupported() ? "  (supported, decoded on the CPU)"
+                                                                  : "  (needs a build with libturbojpeg)")
+                                              : "");
         v4l2_frmsizeenum fs{};
         fs.pixel_format = f;
         for (fs.index = 0; xioctl(fd, VIDIOC_ENUM_FRAMESIZES, &fs) == 0; ++fs.index) {
@@ -300,11 +348,12 @@ void V4l2Source::listFormats(const std::string& device) {
 
 // ---------------------------------------------------------------- factory
 
-std::unique_ptr<FrameSource> makeSource(const std::string& spec, uint32_t w, uint32_t h, uint32_t fps, bool loop) {
+std::unique_ptr<FrameSource> makeSource(const std::string& spec, uint32_t w, uint32_t h, uint32_t fps, bool loop,
+                                        PixFmt pixfmt) {
     if (spec == "test") return std::make_unique<TestPatternSource>(w, h);
     if (spec.rfind("file:", 0) == 0) return std::make_unique<FileSource>(spec.substr(5), w, h, loop);
-    if (spec.rfind("v4l2:", 0) == 0) return std::make_unique<V4l2Source>(spec.substr(5), w, h, fps);
-    if (spec.rfind("/dev/video", 0) == 0) return std::make_unique<V4l2Source>(spec, w, h, fps);
+    if (spec.rfind("v4l2:", 0) == 0) return std::make_unique<V4l2Source>(spec.substr(5), w, h, fps, pixfmt);
+    if (spec.rfind("/dev/video", 0) == 0) return std::make_unique<V4l2Source>(spec, w, h, fps, pixfmt);
     throw std::runtime_error("unknown --input '" + spec + "' (use test, file:PATH or v4l2:/dev/videoN)");
 }
 

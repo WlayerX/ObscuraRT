@@ -14,6 +14,8 @@
 namespace obscura {
 
 enum class AnonMode : uint32_t { Pixelate = 0, Fill = 1 };
+/// Which anonymize shader to run. Auto picks by block size; the others exist for benchmarking.
+enum class AnonKernel : uint32_t { Auto = 0, Serial = 1, Group = 2 };
 
 struct AnonParams {
     bool enabled = true;         // false: output = input (debug only)
@@ -21,6 +23,7 @@ struct AnonParams {
     uint32_t block = 16;         // pixelation block size in pixels
     std::array<float, 3> fill{0.0f, 0.0f, 0.0f};
     bool outline = false;        // draw box borders (debug view)
+    AnonKernel kernel = AnonKernel::Auto;
 };
 
 /// GPU stage durations for one frame, from vkCmdWriteTimestamp.
@@ -28,8 +31,8 @@ struct AnonParams {
 struct GpuTimings {
     bool valid = false;
     double upload_ms = 0;     // staging buffer -> device-local buffer copy
-    double convert_ms = 0;    // YUYV -> RGBA compute
-    double anonymize_ms = 0;  // image copy + anonymize compute
+    double convert_ms = 0;    // YUYV -> RGBA compute (writes raw and output image)
+    double anonymize_ms = 0;  // anonymize compute (only blocks touching a box)
     double output_ms = 0;     // blit to swapchain and/or readback copy; with a window this
                               // includes waiting for the swapchain image to be free
     double total_ms = 0;      // first to last timestamp
@@ -43,6 +46,10 @@ public:
     static constexpr uint32_t kFramesInFlight = 2;
     static constexpr uint32_t kMaxBoxes = 256;
     static constexpr uint32_t kTimestamps = 5;
+    /// Blocks up to this size use anonymize_serial.comp (one invocation per block);
+    /// larger ones use anonymize.comp (one workgroup per block). Chosen by measurement,
+    /// see bench/results.
+    static constexpr uint32_t kSerialMaxBlock = 8;
 
     FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback);
     ~FramePipeline();
@@ -108,7 +115,7 @@ private:
 
     VkDescriptorSetLayout convert_dsl_ = VK_NULL_HANDLE, anon_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout convert_layout_ = VK_NULL_HANDLE, anon_layout_ = VK_NULL_HANDLE;
-    VkPipeline convert_pipe_ = VK_NULL_HANDLE, anon_pipe_ = VK_NULL_HANDLE;
+    VkPipeline convert_pipe_ = VK_NULL_HANDLE, anon_pipe_ = VK_NULL_HANDLE, anon_serial_pipe_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;
 

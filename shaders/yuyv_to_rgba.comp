@@ -1,5 +1,7 @@
 // ObscuraRT - YUYV (YUV 4:2:2, BT.601 limited range) -> RGBA8 on the GPU.
-// One invocation converts one horizontal pixel pair (one 32-bit YUYV word).
+// One invocation converts one horizontal pixel pair (one 32-bit YUYV word) and
+// writes it to both the raw image and the output image, so the anonymize pass
+// starts from a copy of the frame without a separate full-frame copy.
 // SPDX-License-Identifier: AGPL-3.0-only
 #version 450
 
@@ -7,6 +9,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 
 layout(std430, binding = 0) readonly buffer Yuyv { uint words[]; } src;
 layout(rgba8, binding = 1) uniform writeonly image2D dst;
+layout(rgba8, binding = 2) uniform writeonly image2D dst_out;
 
 layout(push_constant) uniform PC {
     uint width;   // pixels, even
@@ -37,6 +40,10 @@ void main() {
     float v = float(w >> 24);
 
     ivec2 p = ivec2(int(pair * 2u), int(row));
-    imageStore(dst, p, vec4(yuvToRgb(y0, u, v), 1.0));
-    imageStore(dst, p + ivec2(1, 0), vec4(yuvToRgb(y1, u, v), 1.0));
+    vec4 c0 = vec4(yuvToRgb(y0, u, v), 1.0);
+    vec4 c1 = vec4(yuvToRgb(y1, u, v), 1.0);
+    imageStore(dst, p, c0);
+    imageStore(dst, p + ivec2(1, 0), c1);
+    imageStore(dst_out, p, c0);
+    imageStore(dst_out, p + ivec2(1, 0), c1);
 }

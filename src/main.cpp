@@ -16,7 +16,10 @@
 #include "stats.h"
 #include "vulkan_context.h"
 
+#include <time.h>
+
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -50,6 +53,7 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 
 struct Options {
     std::string input = "test";
+    PixFmt pixfmt = PixFmt::Auto;
     uint32_t width = 1280, height = 720;
     uint32_t fps = 0;
     uint64_t frames = 0;  // 0 = until closed (window) / 600 (headless)
@@ -58,6 +62,7 @@ struct Options {
     bool loop = true;
     std::string detector;  // default depends on input
     int32_t pad = 0;
+    uint32_t hold = 0;
     AnonParams anon;
     bool side_by_side = false;
     std::string csv;
@@ -78,21 +83,26 @@ void usage() {
         "input\n"
         "  --input SPEC        test | file:PATH (raw YUYV) | v4l2:/dev/videoN     [test]\n"
         "  --res WxH           capture / frame size (width must be even)          [1280x720]\n"
-        "  --fps N             ask the camera for N fps (V4L2 only)\n"
+        "  --fps N             camera: ask for N fps; file/test: replay at N fps\n"
+        "  --pixfmt F          camera format: auto | yuyv | mjpeg                  [auto]\n"
+        "                      auto: YUYV if the camera offers the size, else MJPEG\n"
         "  --no-loop           stop at the end of a file instead of looping\n"
         "  --record PATH       append every input frame (raw YUYV) to PATH\n"
         "  --list-formats DEV  print the camera's pixel formats, sizes and frame rates\n"
         "\n"
         "what to hide\n"
-        "  --detector SPEC     full | none | pattern | static:x,y,w,h[;x,y,w,h...]\n"
+        "  --detector SPEC     full | none | pattern | static:x,y,w,h[;x,y,w,h...] | yunet[:opts]\n"
         "                      [pattern for --input test, otherwise full]\n"
-        "                      There is no ML detector yet: 'full' hides the whole frame,\n"
-        "                      'pattern' uses the test pattern's own subject rectangles.\n"
+        "                      'full' hides the whole frame, 'pattern' uses the test pattern's\n"
+        "                      own subject rectangles, 'yunet' detects faces (ncnn; options\n"
+        "                      model=DIR, gpu=N|cpu, fp16=0|1, score=0.6, nms=0.3)\n"
         "  --pad N             grow every box by N pixels                          [0]\n"
+        "  --hold N            keep a box N frames after the detector loses it     [0]\n"
         "  --mode M            pixelate | fill                                     [pixelate]\n"
         "  --block N           pixelation block size in pixels                     [16]\n"
         "  --fill R,G,B        fill colour, 0-255                                  [0,0,0]\n"
         "  --outline           draw box borders (debug view)\n"
+        "  --anon-kernel K     auto | serial | group (benchmarking; auto picks by block size)\n"
         "\n"
         "output\n"
         "  --headless          no window\n"
@@ -134,9 +144,17 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--res") { if (!parseRes(val(), o.width, o.height)) throw std::runtime_error("bad --res"); }
         else if (a == "--fps") o.fps = uint32_t(std::stoul(val()));
         else if (a == "--no-loop") o.loop = false;
+        else if (a == "--pixfmt") {
+            std::string f = val();
+            if (f == "auto") o.pixfmt = PixFmt::Auto;
+            else if (f == "yuyv") o.pixfmt = PixFmt::Yuyv;
+            else if (f == "mjpeg") o.pixfmt = PixFmt::Mjpeg;
+            else throw std::runtime_error("bad --pixfmt (auto | yuyv | mjpeg)");
+        }
         else if (a == "--record") o.record = val();
         else if (a == "--detector") o.detector = val();
         else if (a == "--pad") o.pad = std::stoi(val());
+        else if (a == "--hold") o.hold = uint32_t(std::stoul(val()));
         else if (a == "--mode") {
             std::string m = val();
             if (m == "pixelate") o.anon.mode = AnonMode::Pixelate;
@@ -150,6 +168,13 @@ std::optional<Options> parse(int argc, char** argv) {
             o.anon.fill = {r / 255.0f, g / 255.0f, b / 255.0f};
         }
         else if (a == "--outline") o.anon.outline = true;
+        else if (a == "--anon-kernel") {
+            std::string k = val();
+            if (k == "auto") o.anon.kernel = AnonKernel::Auto;
+            else if (k == "serial") o.anon.kernel = AnonKernel::Serial;
+            else if (k == "group") o.anon.kernel = AnonKernel::Group;
+            else throw std::runtime_error("bad --anon-kernel (auto | serial | group)");
+        }
         else if (a == "--headless") o.headless = true;
         else if (a == "--side-by-side") o.side_by_side = true;
         else if (a == "--present-mode") {
@@ -209,7 +234,9 @@ struct Row {
     uint64_t capture_ns = 0;
     double wait_slot_ms = kNaN;       // CPU blocked until the frame slot's previous GPU work finished
     double staging_copy_ms = kNaN;    // memcpy of the captured frame into the staging buffer
-    double detect_ms = kNaN;          // detector (no ML backend yet: trivial)
+    double decode_ms = kNaN;          // MJPEG decode on the CPU (empty for uncompressed input)
+    double detect_ms = kNaN;          // detector, total (CPU wall clock)
+    double det_pre_ms = kNaN, det_infer_ms = kNaN, det_post_ms = kNaN;  // ML detector breakdown
     double record_submit_ms = kNaN;   // command recording + vkQueueSubmit
     double capture_to_submit_ms = kNaN;
     double capture_to_present_submit_ms = kNaN;  // capture timestamp -> vkQueuePresentKHR returned
@@ -230,10 +257,13 @@ int run(const Options& o) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    auto source = makeSource(o.input, o.width, o.height, o.fps, o.loop);
+    auto source = makeSource(o.input, o.width, o.height, o.fps, o.loop, o.pixfmt);
     const uint32_t W = source->width(), H = source->height();
     if (W & 1u) throw std::runtime_error("source width must be even");
     auto detector = makeDetector(o.detector);
+    BoxHold hold(o.hold);
+    const uint64_t pace_ns = (o.fps > 0 && !source->live()) ? 1000000000ull / o.fps : 0;
+    uint64_t pace_start = 0;
 
     std::unique_ptr<Presenter> presenter;
     ContextOptions copts;
@@ -263,6 +293,8 @@ int run(const Options& o) {
               << VK_API_VERSION_PATCH(di.api_version) << ")\n"
               << "  input    : " << source->describe() << "\n"
               << "  detector : " << detector->name() << (o.pad ? " (pad " + std::to_string(o.pad) + " px)" : "")
+              << (o.hold ? " (hold " + std::to_string(o.hold) + " frames)" : "")
+              << (pace_ns ? " (paced to " + std::to_string(o.fps) + " fps)" : "")
               << "\n"
               << "  anonymize: " << modeName(o.anon.mode) << ", block " << o.anon.block << "\n"
               << "  output   : " << (presenter ? std::string("window, present mode ") + presenter->presentModeName()
@@ -303,11 +335,18 @@ int run(const Options& o) {
         }
 
         FrameRef fr;
+        if (pace_ns) {  // replay a file / pattern at a camera-like rate
+            if (frame == 0) pace_start = monotonicNs();
+            const uint64_t due = pace_start + frame * pace_ns;
+            timespec ts{time_t(due / 1000000000ull), long(due % 1000000000ull)};
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+        }
         if (!source->next(fr)) break;
 
         Row row;
         row.frame = frame;
         row.capture_ns = fr.capture_ns;
+        if (fr.decode_ms >= 0) row.decode_ms = fr.decode_ms;
 
         const uint32_t slot = uint32_t(frame % FramePipeline::kFramesInFlight);
         uint64_t t0 = monotonicNs();
@@ -316,12 +355,18 @@ int run(const Options& o) {
         std::memcpy(pipe.staging(slot), fr.data, pipe.frameBytes());
         uint64_t t2 = monotonicNs();
         if (recording) recording.write(reinterpret_cast<const char*>(fr.data), std::streamsize(fr.size));
-        source->release();
 
-        FrameInfo info{fr.index, W, H, source->groundTruth()};
+        // The detector reads the frame on the CPU, so the camera buffer goes back after it.
+        FrameInfo info{fr.index, W, H, source->groundTruth(), fr.data};
         detector->detect(info, boxes);
+        source->release();
+        hold.apply(boxes);
         padAndClip(boxes, o.pad, W, H);
         uint64_t t3 = monotonicNs();
+        const DetectTimings dt = detector->lastTimings();
+        if (dt.pre_ms >= 0) row.det_pre_ms = dt.pre_ms;
+        if (dt.infer_ms >= 0) row.det_infer_ms = dt.infer_ms;
+        if (dt.post_ms >= 0) row.det_post_ms = dt.post_ms;
 
         VkCommandBuffer out_cmd = pipe.record(slot, frame, boxes, anon);
         bool show = presenter && presenter->acquire(slot);
@@ -389,16 +434,23 @@ int run(const Options& o) {
         };
         std::printf("  %-34s %8s %8s %8s %8s\n", "[ms]", "mean", "p50", "p95", "p99");
         line("gpu upload", col([](const Row& r) { return r.gpu.valid ? r.gpu.upload_ms : kNaN; }));
-        line("gpu yuyv->rgba", col([](const Row& r) { return r.gpu.valid ? r.gpu.convert_ms : kNaN; }));
-        line("gpu anonymize (incl. image copy)", col([](const Row& r) { return r.gpu.valid ? r.gpu.anonymize_ms : kNaN; }));
+        line("gpu yuyv->rgba (raw + out)", col([](const Row& r) { return r.gpu.valid ? r.gpu.convert_ms : kNaN; }));
+        line("gpu anonymize", col([](const Row& r) { return r.gpu.valid ? r.gpu.anonymize_ms : kNaN; }));
         line("gpu output (blit/readback)", col([](const Row& r) { return r.gpu.valid ? r.gpu.output_ms : kNaN; }));
         line("gpu total", col([](const Row& r) { return r.gpu.valid ? r.gpu.total_ms : kNaN; }));
+        line("cpu mjpeg decode", col([](const Row& r) { return r.decode_ms; }));
         line("cpu staging memcpy", col([](const Row& r) { return r.staging_copy_ms; }));
+        line("cpu detect (total)", col([](const Row& r) { return r.detect_ms; }));
+        line("  detect: preprocess", col([](const Row& r) { return r.det_pre_ms; }));
+        line("  detect: inference", col([](const Row& r) { return r.det_infer_ms; }));
+        line("  detect: decode + nms", col([](const Row& r) { return r.det_post_ms; }));
         line("cpu record + submit", col([](const Row& r) { return r.record_submit_ms; }));
         line("capture -> submit", col([](const Row& r) { return r.capture_to_submit_ms; }));
         line("capture -> present submit", col([](const Row& r) { return r.capture_to_present_submit_ms; }));
         const uint64_t a = rows[first].submit_ns, b = rows.back().submit_ns;
         if (b > a) std::printf("  fps (submitted frames / wall time): %.1f\n", double(rows.size() - 1 - first) / (double(b - a) * 1e-9));
+        // The timestamp source is only known once frames arrived; repeat the input line.
+        if (source->live()) std::printf("  input: %s\n", source->describe().c_str());
     }
 
     if (!o.csv.empty()) {
@@ -411,19 +463,21 @@ int run(const Options& o) {
           << VK_API_VERSION_PATCH(di.api_version) << "\n"
           << "# kernel: " << kernelRelease() << "\n"
           << "# input: " << source->describe() << "\n"
-          << "# detector: " << detector->name() << " | pad " << o.pad << "\n"
+          << "# detector: " << detector->name() << " | pad " << o.pad << " | hold " << o.hold << "\n"
+          << "# pacing_fps: " << (pace_ns ? std::to_string(o.fps) : std::string("none")) << "\n"
           << "# anonymize: " << modeName(o.anon.mode) << " | block " << o.anon.block << "\n"
           << "# output: " << (presenter ? std::string("window ") + presenter->presentModeName() : "headless")
           << (readback ? " + readback" : "") << "\n"
           << "# warmup_frames: " << o.warmup << "\n"
           << "# gpu_timestamps: " << (pipe.timestampsSupported() ? "yes" : "no") << "\n"
-          << "frame,capture_ns,wait_slot_ms,staging_copy_ms,detect_ms,record_submit_ms,capture_to_submit_ms,"
+          << "frame,capture_ns,decode_ms,wait_slot_ms,staging_copy_ms,detect_ms,det_pre_ms,det_infer_ms,det_post_ms,record_submit_ms,capture_to_submit_ms,"
              "capture_to_present_submit_ms,gpu_upload_ms,gpu_convert_ms,gpu_anonymize_ms,gpu_output_ms,"
              "gpu_total_ms,boxes,presented\n";
         for (const Row& r : rows) {
             auto g = [&](double v) { return r.gpu.valid ? f3(v) : std::string(); };
-            f << r.frame << ',' << r.capture_ns << ',' << f3(r.wait_slot_ms) << ',' << f3(r.staging_copy_ms) << ','
-              << f3(r.detect_ms) << ',' << f3(r.record_submit_ms) << ',' << f3(r.capture_to_submit_ms) << ','
+            f << r.frame << ',' << r.capture_ns << ',' << f3(r.decode_ms) << ',' << f3(r.wait_slot_ms) << ',' << f3(r.staging_copy_ms) << ','
+              << f3(r.detect_ms) << ',' << f3(r.det_pre_ms) << ',' << f3(r.det_infer_ms) << ','
+              << f3(r.det_post_ms) << ',' << f3(r.record_submit_ms) << ',' << f3(r.capture_to_submit_ms) << ','
               << f3(r.capture_to_present_submit_ms) << ',' << g(r.gpu.upload_ms) << ',' << g(r.gpu.convert_ms)
               << ',' << g(r.gpu.anonymize_ms) << ',' << g(r.gpu.output_ms) << ',' << g(r.gpu.total_ms) << ','
               << r.boxes << ',' << (r.presented ? 1 : 0) << '\n';

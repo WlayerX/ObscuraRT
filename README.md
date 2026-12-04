@@ -8,7 +8,7 @@
 
 ObscuraRT takes a camera feed, hides the sensitive regions of each frame on the GPU, and only then shows the frame, so raw pixels never have to leave the device. The motivation is privacy by design for camera systems that fall under KVKK/GDPR. ObscuraRT does not make a system compliant. Compliance is a legal assessment, not a software feature.
 
-> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam, raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **There is no ML detector yet**, so it hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. Person/face detection on ncnn's Vulkan backend is the next milestone. The status table below is the source of truth; if any other file disagrees, the table wins.
+> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam (YUYV or MJPEG), raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **Face detection works as a first version**: YuNet on ncnn (Vulkan or CPU) finds faces and only those boxes are hidden. It is optional (ncnn and the model are fetched by scripts), slower than it should be, and checked live with one person so far, not on a benchmark. Without it, ObscuraRT hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. The status table below is the source of truth; if any other file disagrees, the table wins.
 
 ## Status
 
@@ -19,14 +19,16 @@ Checked against the code on this branch on 4 Dec 2026.
 | Vulkan instance, device selection (prefers discrete, `--device N`), one graphics+compute(+present) queue | **Working** | `src/vulkan_context.cpp` |
 | Upload: host staging buffer → device-local buffer | **Working** | `src/frame_pipeline.cpp` |
 | YUYV → RGBA (BT.601 limited range) on the GPU | **Working, tested** | `shaders/yuyv_to_rgba.comp`; matches the CPU reference within ±1 per channel |
-| Region anonymization: pixelate (block average) / solid fill inside boxes | **Working, tested** | `shaders/anonymize.comp`; pixels outside boxes are bit-identical to the input |
+| Region anonymization: pixelate (block average) / solid fill inside boxes | **Working, tested** | `shaders/anonymize.comp` (one workgroup per block) and `anonymize_serial.comp` (≤ 8 px blocks), picked by block size; only the boxes' bounding rectangle is dispatched. Pixels outside boxes are bit-identical to the input. |
+| Box hold (`--hold N`): keep a box N frames after the detector loses it | **Working, unit-tested** | `BoxHold` in `src/detector.cpp`; becomes useful once a model can miss frames |
 | Per-stage GPU timestamps → CSV, run summary (mean / p50 / p95 / p99) | **Working** | `vkCmdWriteTimestamp`; see [docs/MEASUREMENT.md](docs/MEASUREMENT.md) |
 | Window: GLFW + swapchain, blit, side-by-side debug view, box outlines | **Working** | `src/presenter.cpp` |
-| V4L2 webcam input (mmap streaming, driver timestamps) | **Working, YUYV only** | `src/frame_source.cpp`. MJPEG is not decoded, so cameras that offer 720p/1080p only as MJPEG are limited to their YUYV sizes (often 640×480). |
-| Raw YUYV file replay / recording (`--input file:`, `--record`) | **Working** | for benchmarks that must not depend on the camera |
+| V4L2 webcam input (mmap streaming, driver timestamps) | **Working: YUYV, and MJPEG decoded on the CPU** | `src/frame_source.cpp`, `src/mjpeg.cpp`. MJPEG is decoded with libjpeg-turbo to YUYV, so the GPU path is the same; the decode is timed as its own column. Picked automatically when the camera has no YUYV mode at the requested size (`--pixfmt` overrides). Needs `libturbojpeg0-dev` at build time; without it the build still works, YUYV only. |
+| Raw YUYV file replay / recording (`--input file:`, `--record`), replay pacing (`--fps`) | **Working** | for benchmarks that must not depend on the camera |
 | GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml` |
-| Person / face detection (pluggable `Detector`, ncnn Vulkan backend) | **Planned (M3)** | The `Detector` interface exists (`include/detector.h`). **ncnn is not in the repo yet.** |
-| Temporal smoothing of boxes, video file output | Planned | |
+| Face detection: YuNet on ncnn (`--detector yunet`) | **Working, first version (M3)** | `src/yunet_detector.cpp`. Optional: `tools/build_ncnn.sh` + `tools/get_yunet.sh`. The converted model matches onnxruntime within 1e-4 (fp32). Live: one face found in every frame, and no false box on 300 test-pattern frames (see below). **Not an accuracy benchmark.** Preprocessing is on the CPU and ncnn runs on its own `VkDevice`; sharing ObscuraRT's device works headless in the self-test (`--ncnn-device N`) but is not used by the app yet. |
+| Person detection (YOLO26n, AGPL) | Planned, optional | |
+| Video file output | Planned | |
 | Raspberry Pi 5 (V3DV) results | **Not measured yet** | |
 | Windows / macOS | Not supported | Linux-only (V4L2) |
 
@@ -34,7 +36,8 @@ Checked against the code on this branch on 4 Dec 2026.
 
 | `--detector` | What gets hidden | Use |
 |---|---|---|
-| `full` *(default for camera/file input)* | the whole frame | privacy-safe default while there is no model |
+| `full` *(default for camera/file input)* | the whole frame | privacy-safe default, needs no model |
+| `yunet[:gpu=N,fp16=0,score=0.6]` | faces found by YuNet (ncnn) | face anonymization; misses are possible, so combine with `--hold` and `--pad` |
 | `static:x,y,w,h;...` | fixed rectangles | e.g. a door or a desk in a fixed camera view |
 | `pattern` *(default for `--input test`)* | the test pattern's own moving subjects. This is an oracle for testing region anonymization, **not a detector**. | development and benchmarks |
 | `none` | nothing | debugging only |
@@ -49,21 +52,46 @@ Headless, synthetic test pattern, 1000 frames after 100 warm-up frames, block 16
 
 | Device | Resolution | What's hidden | Upload | YUYV→RGBA | Anonymize | **GPU total p50 / p95** |
 |---|---|---|---:|---:|---:|---:|
-| RTX 4060 **Laptop** (NVIDIA 580.196.11) | 1280×720 | whole frame, pixelate | 0.149 | 0.009 | 0.129 | **0.289 / 0.296 ms** |
-| | 1920×1080 | whole frame, pixelate | 0.340 | 0.022 | 0.256 | **0.623 / 0.651 ms** |
-| | 1920×1080 | 3 regions, pixelate | 0.340 | 0.018 | 0.132 | **0.497 / 0.551 ms** |
-| | 1920×1080 | whole frame, fill | 0.336 | 0.024 | 0.208 | **0.571 / 0.592 ms** |
-| Radeon 760M iGPU (RADV, Mesa 25.2.8) | 1280×720 | whole frame, pixelate | 0.043 | 0.083 | 0.545 | **0.702 / 0.808 ms** |
-| | 1920×1080 | whole frame, pixelate | 0.107 | 0.196 | 1.497 | **1.845 / 2.629 ms** |
-| | 1920×1080 | 3 regions, pixelate | 0.111 | 0.221 | 0.820 | **1.194 / 1.639 ms** |
-| | 1920×1080 | whole frame, fill | 0.109 | 0.205 | 1.176 | **1.536 / 1.762 ms** |
+| RTX 4060 **Laptop** (NVIDIA 580.196.11) | 1280×720 | whole frame, pixelate | 0.149 | 0.016 | 0.057 | **0.225 / 0.226 ms** |
+| | 1920×1080 | whole frame, pixelate | 0.313 | 0.046 | 0.130 | **0.496 / 0.525 ms** |
+| | 1920×1080 | 3 regions, pixelate | 0.318 | 0.054 | 0.031 | **0.406 / 0.435 ms** |
+| | 1920×1080 | whole frame, fill | 0.337 | 0.051 | 0.046 | **0.437 / 0.464 ms** |
+| Radeon 760M iGPU (RADV, Mesa 25.2.8) | 1280×720 | whole frame, pixelate | 0.046 | 0.147 | 0.321 | **0.539 / 0.577 ms** |
+| | 1920×1080 | whole frame, pixelate | 0.110 | 0.351 | 0.676 | **1.151 / 1.245 ms** |
+| | 1920×1080 | 3 regions, pixelate | 0.113 | 0.379 | 0.157 | **0.666 / 0.749 ms** |
+| | 1920×1080 | whole frame, fill | 0.114 | 0.389 | 0.301 | **0.836 / 0.949 ms** |
 
 Stage columns are p50 in ms. How to read these:
 - They cover **GPU processing only**, not capture or display. Headless FPS in these runs (about 420 at 1080p) is capped by the CPU drawing the test pattern, so it is not a pipeline number.
-- On the discrete GPU, upload over PCIe is the largest stage. On the iGPU, upload is cheap (shared memory) and the anonymize pass dominates. That pass is the next optimization target (see good first issues).
-- **There is no detector in these numbers.** ML inference will be added as its own column, timed separately.
+- On the discrete GPU, upload over PCIe is now roughly 60–80% of GPU time. On the iGPU, upload is cheap (shared memory); whole-frame pixelation and the convert pass (which writes two images) dominate.
+- Compared with the first version of this pipeline (the same benchmark at 1080p, whole frame, pixelate), GPU total p50 fell from 0.623 to 0.496 ms on the RTX 4060 Laptop and from 1.845 to 1.151 ms on the 760M (p95 from 2.63 to 1.25 ms). Three changes did it: a workgroup-per-block shared-memory reduction, the convert pass writing the output image directly (no full-frame copy), and dispatching only the boxes' bounding rectangle. Both kernels are kept: one invocation per block is faster up to 8 px blocks, the workgroup kernel from 12 px up (measured with `--anon-kernel`).
+- **There is no detector in these numbers.** Detection is timed separately (`detect_ms` and its breakdown in the CSV).
 
-**Live webcam (RTX 4060 Laptop, HP True Vision FHD, YUYV 640×480, whole frame pixelated):** the GPU total p50 was 0.43 ms. Capture→submit p50 was 24.6 ms, measured from the driver's buffer timestamp, which includes the camera's USB transfer and exposure. The camera delivered about 15 fps in that room, under its nominal 30. This was a 90-frame headless check, not a protocol run, and no frames were stored.
+**Live webcam (RTX 4060 Laptop, HP True Vision FHD, whole frame pixelated, 120 frames after 30 warm-up, headless, no frames stored):**
+
+| Camera format | MJPEG decode (CPU) p50 / p95 | GPU total p50 | Capture→submit p50 / p95 |
+|---|---:|---:|---:|
+| YUYV 640×480 | – | 0.649 ms | 28.2 / 28.4 ms |
+| MJPEG 1280×720 | 6.18 / 7.07 ms | 1.842 ms | 33.9 / 35.3 ms |
+| MJPEG 1920×1080 | 10.24 / 11.70 ms | 5.203 ms | 37.4 / 39.9 ms |
+
+- Capture→submit starts at the driver's buffer timestamp, which for this camera is the **start of exposure**. It therefore includes exposure, sensor readout and USB transfer, plus the MJPEG decode. It is not display latency.
+- The camera delivered about 15 fps in that room (nominal 30; auto exposure lengthens frames in dim light).
+- **GPU times in live runs are higher than in the table above because the GPU clocks down between frames at 15 fps.** The same synthetic 720p run paced to 15 fps (`--fps 15`) took 0.577 ms in the anonymize pass versus 0.057 ms unpaced. Live and benchmark numbers are not comparable; compare like with like.
+- These are short checks, not protocol runs.
+
+**Live face detection (YuNet, `--detector yunet`, MJPEG 1280×720, one person in front of the laptop camera, headless, 90–120 measured frames per run, no frames stored):**
+
+| Detector runs on | Precision | Faces found | Preprocess p50 | Inference p50 | Detect total p50 | Capture→submit p50 |
+|---|---|---|---:|---:|---:|---:|
+| RTX 4060 Laptop (ncnn Vulkan) | fp16 | 1 in 120/120 frames | 2.72 ms | 9.97 ms | 12.65 ms | 44.4 ms |
+| RTX 4060 Laptop (ncnn Vulkan) | fp32 | 1 in 90/90 | 1.98 ms | 10.57 ms | 12.75 ms | 44.6 ms |
+| Radeon 760M (ncnn Vulkan) | fp16 | 1 in 90/90 | 2.41 ms | 6.27 ms | 8.74 ms | 41.8 ms |
+| CPU (ncnn, Ryzen 5 7640HS) | – | 1 in 90/90 | 2.08 ms | 9.96 ms | 12.08 ms | 45.4 ms |
+
+- On the synthetic test pattern (no faces) YuNet reported no box in 300 frames.
+- **Inference is far slower than it should be.** On the RTX it is no faster than the CPU. At 15 fps the GPU clocks down between frames (an unpaced test-pattern run measured 3.3 ms for the whole detect step), and every frame uploads a 640×640 fp32 input from the CPU. Moving preprocessing to the GPU and sharing the device are the next steps; until then these numbers describe this first version only.
+- With faces only, the anonymize pass is cheaper: 0.125 ms p50 instead of 0.577 ms for the whole frame (same run conditions).
 
 The Raspberry Pi 5 and the ncnn comparisons from the v2 plan are **not measured yet**.
 
@@ -73,7 +101,7 @@ Tested on Ubuntu 25.10 (kernel 6.17) with NVIDIA 580.196.11, Mesa 25.2.8 (RADV a
 
 ```bash
 # Ubuntu / Debian
-sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev
+sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev libturbojpeg0-dev  # libturbojpeg: optional, for MJPEG cameras
 git clone https://github.com/WlayerX/ObscuraRT.git && cd ObscuraRT
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j"$(nproc)"
@@ -87,9 +115,11 @@ Shaders are compiled to SPIR-V by CMake and embedded in the binary. There are no
 ```bash
 ./build/obscura_rt                                        # test pattern in a window, subjects pixelated
 ./build/obscura_rt --side-by-side --outline               # raw | anonymized, with boxes drawn
-./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model yet)
+./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model needed)
+./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 --detector yunet --hold 3 --pad 16 --outline  # faces only (ncnn)
 ./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:200,100,240,280 --mode fill
-./build/obscura_rt --list-formats /dev/video0             # what the camera can deliver as YUYV
+./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 # 720p webcam (MJPEG if the camera has no YUYV 720p)
+./build/obscura_rt --list-formats /dev/video0             # what the camera can deliver, and which formats are supported
 ./build/obscura_rt --headless --frames 1100 --warmup 100 --csv run.csv
 python3 tools/summarize.py run.csv
 ```
@@ -120,7 +150,7 @@ flowchart LR
 
 - **Two frames in flight.** Every per-frame resource (staging, images, descriptor sets, command buffers, timestamp queries) is duplicated per slot, so frame N+1 is prepared while frame N runs on the GPU.
 - **Processing and output are separate batches** in one `vkQueueSubmit`. Waiting for a swapchain image therefore never shows up as "upload" time.
-- **The anonymize pass touches only blocks that intersect a box.** The output is first a `vkCmdCopyImage` of the input, then one invocation per image-aligned block averages or fills it. The cost follows the hidden area, and blocks don't "swim" as a box moves.
+- **The anonymize pass touches only blocks that intersect a box.** The convert pass writes the frame to both the raw and the output image. Anonymize then dispatches only over the boxes' bounding rectangle, and each image-aligned block is averaged (one workgroup, shared-memory reduction) or filled. The cost follows the hidden area, and blocks don't "swim" as a box moves.
 - **Pixels stay on the GPU** after upload. Nothing is read back unless you ask for `--dump`.
 
 More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/MEASUREMENT.md](docs/MEASUREMENT.md).
@@ -152,32 +182,32 @@ More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/
 |---|---|---|---|
 | M0 · Honest docs | 30 Nov 2026 | README, ROADMAP, BUILD and QUICKSTART agree with the code | ✅ |
 | M1 · Dispatch works | early Dec 2026 | staging → GPU, barriers, `vkCmdDispatch`, output in a window, GPU timestamps in a CSV | ✅ |
-| M2 · Real input | mid Dec 2026 | V4L2 mmap streaming, YUYV → RGB on the GPU, file replay for benchmarks | ✅ (YUYV only; MJPEG open) |
+| M2 · Real input | mid Dec 2026 | V4L2 mmap streaming, YUYV → RGB on the GPU, file replay for benchmarks | ✅ (YUYV, and MJPEG via CPU decode) |
 | M3 · Detection on the shared device | mid–late Dec 2026 | ncnn Vulkan backend behind `Detector` on the same `VkDevice` (YOLO26n person first, YuNet face if conversion works) | ⏳ next |
 | M4 · Region anonymization from detections | late Dec 2026 | boxes from the model drive the existing region pass; person mode, face mode if a model is ready | GPU side ✅, model ⏳ |
 | M5 · First measured demo | 31 Dec 2026 | results for the RTX 4060 and the Pi 5 with raw logs; demo clip; release v0.2.0 | ⏳ |
-| Later | 2027 | permissive default detector, temporal smoothing, MJPEG, video file output, Vulkan Video encode | |
+| Later | 2027 | permissive default detector, temporal smoothing, GPU MJPEG decode, video file output, Vulkan Video encode | |
 
 Dates are targets, not promises. Details: [ROADMAP.md](ROADMAP.md).
 
-### Detector backends (planned)
+### Detector backends
 
-The pipeline talks to a small `Detector` interface (`include/detector.h`). Each model will be a separate backend running on ncnn's Vulkan backend. Models keep their own licenses, so the choice of backend matters:
+The pipeline talks to a small `Detector` interface (`include/detector.h`). Each model is a separate backend on ncnn (Vulkan or CPU). Models keep their own licenses, so the choice of backend matters:
 
 | Backend | Detects | Model license | Role |
 |---|---|---|---|
 | Ultralytics YOLO26n (`format=ncnn`) | person (COCO); faces only with a face-trained checkpoint | AGPL-3.0 or Ultralytics Enterprise | optional backend for the AGPL build |
-| YuNet (OpenCV Zoo) | faces | MIT (model folder); training code BSD-3-Clause | candidate permissive default (under evaluation) |
+| YuNet (OpenCV Zoo, `2023mar`) | faces | MIT (model folder); training code BSD-3-Clause | **integrated** as `--detector yunet`; candidate permissive default |
 
-Open items for YuNet: convert it from ONNX to ncnn and check its accuracy after conversion. Separately, check whether the WIDER FACE training data affects commercial use of the weights. The main technical risk is ncnn creating the `VkDevice` while ObscuraRT builds its own pipelines on it (`ncnn::VulkanDevice::vkdevice()`, `acquire_queue()`), so that will be validated first.
+YuNet converts to ncnn without loss (outputs match onnxruntime within 1e-4 in fp32). Still open: an accuracy check on a labelled face set, and whether the WIDER FACE training data affects commercial use of the weights. The main technical risk was ncnn creating the `VkDevice` while ObscuraRT builds its own pipelines on it (`ncnn::VulkanDevice::vkdevice()`, `acquire_queue()`). That now works headless; the window path does not yet (see the M3 notes in [ROADMAP.md](ROADMAP.md)).
 
 ## Good first issues
 
-1. **Faster anonymize pass on iGPUs.** Today one invocation loops over a whole 16×16 block, and on the Radeon 760M this pass is 80% of GPU time at 1080p. Try one workgroup per block with a shared-memory reduction, then compare with `tools/bench.sh`.
-2. **MJPEG input.** Many webcams offer 720p and 1080p only as MJPEG. Decode on the CPU (libjpeg-turbo) as a first step, and time it as its own column.
-3. **On-screen HUD.** Stage times are currently shown only in the window title. Add a small bitmap-font overlay drawn by a compute pass.
-4. **`--fps` pacing for file replay**, so file runs can mimic a 30 fps camera.
-5. **Present timing.** If `VK_KHR_present_id` / `VK_KHR_present_wait` are available, add a "present completed" column.
+1. **Decode MJPEG off the capture thread.** Today the 1080p decode (about 10 ms) runs inline before the frame is submitted. A decode thread, or Vulkan-side Huffman/IDCT later, would take it off the critical path; measure capture→submit before and after.
+2. **On-screen HUD.** Stage times are currently shown only in the window title. Add a small bitmap-font overlay drawn by a compute pass.
+3. **Present timing.** If `VK_KHR_present_id` / `VK_KHR_present_wait` are available, add a "present completed" column.
+4. **Skip the staging copy on iGPUs.** On shared-memory devices the convert pass could read the host-visible staging buffer directly; measure whether that beats the copy.
+5. **Blur mode.** A separable box or Gaussian blur inside boxes, with a note on how reversible it is compared with fill.
 
 Issues and discussion are welcome now. **Pull requests can be merged only after the contributor agreement described under License exists.** See [CONTRIBUTING.md](CONTRIBUTING.md).
 

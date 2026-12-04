@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 
 COLUMNS = [
+    ("decode_ms", "MJPEG decode (CPU)"),
+    ("detect_ms", "detect (CPU)"),
     ("gpu_upload_ms", "upload"),
     ("gpu_convert_ms", "yuyv→rgba"),
     ("gpu_anonymize_ms", "anonymize"),
