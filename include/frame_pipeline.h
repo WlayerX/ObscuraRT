@@ -1,0 +1,120 @@
+// ObscuraRT - on-device video anonymization with Vulkan compute
+// Copyright (C) 2025-2026 Semih Taha Aksoy (WlayerX)
+// SPDX-License-Identifier: AGPL-3.0-only
+
+#pragma once
+
+#include "detector.h"
+#include "vulkan_context.h"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace obscura {
+
+enum class AnonMode : uint32_t { Pixelate = 0, Fill = 1 };
+
+struct AnonParams {
+    bool enabled = true;         // false: output = input (debug only)
+    AnonMode mode = AnonMode::Pixelate;
+    uint32_t block = 16;         // pixelation block size in pixels
+    std::array<float, 3> fill{0.0f, 0.0f, 0.0f};
+    bool outline = false;        // draw box borders (debug view)
+};
+
+/// GPU stage durations for one frame, from vkCmdWriteTimestamp.
+/// These are durations, not points on a shared CPU/GPU time axis.
+struct GpuTimings {
+    bool valid = false;
+    double upload_ms = 0;     // staging buffer -> device-local buffer copy
+    double convert_ms = 0;    // YUYV -> RGBA compute
+    double anonymize_ms = 0;  // image copy + anonymize compute
+    double output_ms = 0;     // blit to swapchain and/or readback copy; with a window this
+                              // includes waiting for the swapchain image to be free
+    double total_ms = 0;      // first to last timestamp
+};
+
+/// Per-frame GPU work: upload YUYV -> convert to RGBA -> anonymize inside boxes.
+/// Resources are duplicated per frame in flight so consecutive frames never
+/// share an image. Frame pixels stay on the GPU unless readback is requested.
+class FramePipeline {
+public:
+    static constexpr uint32_t kFramesInFlight = 2;
+    static constexpr uint32_t kMaxBoxes = 256;
+    static constexpr uint32_t kTimestamps = 5;
+
+    FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback);
+    ~FramePipeline();
+    FramePipeline(const FramePipeline&) = delete;
+    FramePipeline& operator=(const FramePipeline&) = delete;
+
+    struct Completed {
+        bool has_frame = false;
+        uint64_t frame_id = 0;
+        GpuTimings timings;
+    };
+
+    /// Waits until slot `slot` is free; reports the frame that last used it.
+    Completed acquireSlot(uint32_t slot);
+
+    uint8_t* staging(uint32_t slot) { return static_cast<uint8_t*>(slots_[slot].staging.mapped); }
+    size_t frameBytes() const { return size_t(width_) * height_ * 2; }
+
+    /// Records upload/convert/anonymize into the slot's processing command buffer, then
+    /// begins and returns its output command buffer (record a blit into it, or nothing).
+    VkCommandBuffer record(uint32_t slot, uint64_t frame_id, const std::vector<Box>& boxes,
+                           const AnonParams& params);
+    /// Records the readback copy (if enabled) + final timestamp and ends the output buffer.
+    void finish(uint32_t slot);
+    /// Submits processing, then output (which waits on `wait` and signals `signal`).
+    void submit(uint32_t slot, VkSemaphore wait = VK_NULL_HANDLE, VkSemaphore signal = VK_NULL_HANDLE);
+
+    const Image& rawImage(uint32_t slot) const { return slots_[slot].rgba; }
+    const Image& outImage(uint32_t slot) const { return slots_[slot].out; }
+    /// RGBA8 pixels of the slot's last output (valid after acquireSlot() of that slot
+    /// or waitIdle(); only when constructed with readback = true).
+    const uint8_t* readback(uint32_t slot) const { return static_cast<const uint8_t*>(slots_[slot].readback.mapped); }
+    const uint8_t* readbackRaw(uint32_t slot) const { return static_cast<const uint8_t*>(slots_[slot].readback_raw.mapped); }
+
+    void waitIdle();
+    bool timestampsSupported() const { return timestamps_; }
+    uint32_t width() const { return width_; }
+    uint32_t height() const { return height_; }
+
+private:
+    struct Slot {
+        Buffer staging;       // host-visible YUYV
+        Buffer yuyv;          // device-local YUYV
+        Buffer boxes;         // host-visible ivec4[kMaxBoxes]
+        Image rgba;           // converted frame (raw)
+        Image out;            // anonymized frame
+        Buffer readback;      // optional host copy of `out`
+        Buffer readback_raw;  // optional host copy of `rgba`
+        VkDescriptorSet convert_set = VK_NULL_HANDLE;
+        VkDescriptorSet anon_set = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;      // processing
+        VkCommandBuffer out_cmd = VK_NULL_HANDLE;  // output: blit / readback
+        VkFence fence = VK_NULL_HANDLE;
+        bool in_flight = false;
+        uint64_t frame_id = 0;
+    };
+
+    const VulkanContext& ctx_;
+    uint32_t width_, height_;
+    bool readback_enabled_;
+    bool timestamps_ = false;
+    std::array<Slot, kFramesInFlight> slots_{};
+
+    VkDescriptorSetLayout convert_dsl_ = VK_NULL_HANDLE, anon_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout convert_layout_ = VK_NULL_HANDLE, anon_layout_ = VK_NULL_HANDLE;
+    VkPipeline convert_pipe_ = VK_NULL_HANDLE, anon_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorPool pool_ = VK_NULL_HANDLE;
+    VkQueryPool queries_ = VK_NULL_HANDLE;
+
+    void createPipelines();
+    void createSlot(uint32_t i);
+    GpuTimings readTimings(uint32_t slot);
+};
+
+}  // namespace obscura

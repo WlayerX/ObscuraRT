@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libvulkan-dev glslc glslang-tools \
+            libglfw3-dev mesa-vulkan-drivers vulkan-tools
+
+      - name: Validate shaders
+        run: |
+          for s in shaders/*.comp; do glslangValidator -V --target-env vulkan1.2 -o /dev/null "$s"; done
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      # No GPU on the runner: Mesa's lavapipe (CPU Vulkan driver) runs the same SPIR-V.
+      - name: GPU self-test on lavapipe
+        run: ./build/obscura_selftest
+
+      - name: Headless smoke run
+        run: ./build/obscura_rt --headless --frames 30 --warmup 5 --res 640x360 --csv smoke.csv
+
+      - name: Summarize CSV
+        run: python3 tools/summarize.py smoke.csv

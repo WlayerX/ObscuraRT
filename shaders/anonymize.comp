@@ -1,0 +1,89 @@
+// ObscuraRT - region anonymization.
+//
+// The output image already holds a copy of the input frame (vkCmdCopyImage).
+// This pass runs one invocation per block of the image-aligned block grid and
+// only touches blocks that intersect a box, so its cost scales with the area
+// to hide, not with the frame size.
+//
+//   MODE_PIXELATE: every pixel of (block ∩ box) gets the average colour of the
+//                  whole block. The grid is aligned to the image, so blocks do
+//                  not "swim" as a box moves.
+//   MODE_FILL:     every pixel of the box gets pc.fill (strongest mode; nothing
+//                  of the original survives).
+//
+// Boxes are pixel rectangles [x0, y0, x1, y1) already clipped to the image.
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(rgba8, binding = 0) uniform readonly image2D src;
+layout(rgba8, binding = 1) uniform writeonly image2D dst;
+layout(std430, binding = 2) readonly buffer Boxes { ivec4 box[]; } boxes;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint box_count;
+    uint mode;
+    uint block;
+    uint flags;
+    uint pad0;
+    uint pad1;
+    vec4 fill;
+} pc;
+
+const uint MODE_PIXELATE = 0u;
+const uint MODE_FILL = 1u;
+const uint FLAG_OUTLINE = 1u;     // draw box borders (debug view)
+const uint FLAG_SKIP_ANON = 2u;   // anonymization disabled: outlines only
+const int OUTLINE_PX = 2;
+
+void main() {
+    int bs = int(pc.block);
+    ivec2 b0 = ivec2(gl_GlobalInvocationID.xy) * bs;
+    ivec2 size = ivec2(int(pc.width), int(pc.height));
+    if (b0.x >= size.x || b0.y >= size.y) return;
+    ivec2 b1 = min(b0 + ivec2(bs), size);
+
+    bool have_avg = false;
+    vec4 avg = vec4(0.0);
+
+    uint anon_count = (pc.flags & FLAG_SKIP_ANON) != 0u ? 0u : pc.box_count;
+    for (uint i = 0u; i < anon_count; ++i) {
+        ivec4 bx = boxes.box[i];
+        ivec2 lo = max(b0, bx.xy);
+        ivec2 hi = min(b1, bx.zw);
+        if (lo.x >= hi.x || lo.y >= hi.y) continue;
+
+        vec4 c = vec4(pc.fill.rgb, 1.0);
+        if (pc.mode == MODE_PIXELATE) {
+            if (!have_avg) {
+                vec4 s = vec4(0.0);
+                for (int y = b0.y; y < b1.y; ++y)
+                    for (int x = b0.x; x < b1.x; ++x)
+                        s += imageLoad(src, ivec2(x, y));
+                avg = s / float((b1.x - b0.x) * (b1.y - b0.y));
+                have_avg = true;
+            }
+            c = vec4(avg.rgb, 1.0);
+        }
+        for (int y = lo.y; y < hi.y; ++y)
+            for (int x = lo.x; x < hi.x; ++x)
+                imageStore(dst, ivec2(x, y), c);
+    }
+
+    if ((pc.flags & FLAG_OUTLINE) != 0u) {
+        // Debug view: draw box borders on top of the anonymized output.
+        for (uint i = 0u; i < pc.box_count; ++i) {
+            ivec4 bx = boxes.box[i];
+            ivec2 lo = max(b0, bx.xy);
+            ivec2 hi = min(b1, bx.zw);
+            for (int y = lo.y; y < hi.y; ++y)
+                for (int x = lo.x; x < hi.x; ++x)
+                    if (x < bx.x + OUTLINE_PX || x >= bx.z - OUTLINE_PX ||
+                        y < bx.y + OUTLINE_PX || y >= bx.w - OUTLINE_PX)
+                        imageStore(dst, ivec2(x, y), vec4(0.1, 1.0, 0.2, 1.0));
+        }
+    }
+}

@@ -1,0 +1,20 @@
+ObscuraRT 0.2.0-dev (7c90f2e-dirty)
+  device   : NVIDIA GeForce RTX 4060 Laptop GPU (discrete, driver 580.196.11, Vulkan 1.4.312)
+  input    : test pattern 1280x720 (3 moving subjects)
+  detector : pattern-oracle
+  anonymize: fill, block 16
+  output   : headless
+  GPU timestamps: yes (1.0000 ns/tick)
+
+frames: 1100 total, 1000 measured (warm-up 100)
+  [ms]                                   mean      p50      p95      p99
+  gpu upload                            0.149    0.149    0.151    0.200   (n=1000)
+  gpu yuyv->rgba                        0.009    0.009    0.009    0.009   (n=1000)
+  gpu anonymize (incl. image copy)      0.050    0.049    0.067    0.075   (n=1000)
+  gpu output (blit/readback)            0.002    0.002    0.003    0.003   (n=1000)
+  gpu total                             0.211    0.209    0.228    0.259   (n=1000)
+  cpu staging memcpy                    0.068    0.044    0.127    0.174   (n=1000)
+  cpu record + submit                   0.014    0.012    0.022    0.034   (n=1000)
+  capture -> submit                     0.084    0.057    0.144    0.212   (n=1000)
+  fps (submitted frames / wall time): 938.5
+wrote /home/wlayerx/Development/cv/obscurart/bench/results/rtx4060-laptop/1280x720-fill-regions.csv

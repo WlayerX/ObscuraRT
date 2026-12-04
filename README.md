@@ -1,278 +1,200 @@
-![Platform](https://img.shields.io/badge/platform-linux%20%7C%20windows-lightgrey)
-![Language](https://img.shields.io/badge/language-C%2B%2B20-blue)
-![Graphics](https://img.shields.io/badge/graphics-Vulkan%201.3-red)
-![Build](https://img.shields.io/badge/build-CMake-success)
-![Status](https://img.shields.io/badge/status-active%20development-orange)
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](https://www.gnu.org/licenses/agpl-3.0)
-![Commercial](https://img.shields.io/badge/commercial-license%20available-important)
-![GitHub Repo stars](https://img.shields.io/github/stars/WlayerX/ObscuraRT?style=flat)
-![GitHub issues](https://img.shields.io/github/issues/WlayerX/ObscuraRT)
+# ObscuraRT
 
-# ObscuraRT: Real-Time Video Anonymization at the Edge
+**An open-source Vulkan compute pipeline for on-device video anonymization. No CUDA dependency.**
 
-## Overview
+[![ci](https://github.com/WlayerX/ObscuraRT/actions/workflows/ci.yml/badge.svg)](https://github.com/WlayerX/ObscuraRT/actions/workflows/ci.yml)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
 
-**ObscuraRT** is a GPU-accelerated, privacy-preserving video anonymization system for real-time edge processing. It uses **Vulkan compute shaders** to anonymize video locally without sending raw frames to the cloud.
+ObscuraRT takes a camera feed, hides the sensitive regions of each frame on the GPU, and only then shows the frame, so raw pixels never have to leave the device. The motivation is privacy by design for camera systems that fall under KVKK/GDPR. ObscuraRT does not make a system compliant. Compliance is a legal assessment, not a software feature.
 
-[![Buy Me a Coffee](https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png)](https://www.buymeacoffee.com/wlayerx)
+> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam, raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **There is no ML detector yet**, so it hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. Person/face detection on ncnn's Vulkan backend is the next milestone. The status table below is the source of truth; if any other file disagrees, the table wins.
 
-## Star History
+## Status
 
-<a href="https://www.star-history.com/#WlayerX/ObscuraRT&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=WlayerX/ObscuraRT&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=WlayerX/ObscuraRT&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=WlayerX/ObscuraRT&type=date&legend=top-left" />
- </picture>
-</a>
+Checked against the code on this branch on 4 Dec 2026.
 
-### Key Architecture
+| Area | State | Where / notes |
+|---|---|---|
+| Vulkan instance, device selection (prefers discrete, `--device N`), one graphics+compute(+present) queue | **Working** | `src/vulkan_context.cpp` |
+| Upload: host staging buffer → device-local buffer | **Working** | `src/frame_pipeline.cpp` |
+| YUYV → RGBA (BT.601 limited range) on the GPU | **Working, tested** | `shaders/yuyv_to_rgba.comp`; matches the CPU reference within ±1 per channel |
+| Region anonymization: pixelate (block average) / solid fill inside boxes | **Working, tested** | `shaders/anonymize.comp`; pixels outside boxes are bit-identical to the input |
+| Per-stage GPU timestamps → CSV, run summary (mean / p50 / p95 / p99) | **Working** | `vkCmdWriteTimestamp`; see [docs/MEASUREMENT.md](docs/MEASUREMENT.md) |
+| Window: GLFW + swapchain, blit, side-by-side debug view, box outlines | **Working** | `src/presenter.cpp` |
+| V4L2 webcam input (mmap streaming, driver timestamps) | **Working, YUYV only** | `src/frame_source.cpp`. MJPEG is not decoded, so cameras that offer 720p/1080p only as MJPEG are limited to their YUYV sizes (often 640×480). |
+| Raw YUYV file replay / recording (`--input file:`, `--record`) | **Working** | for benchmarks that must not depend on the camera |
+| GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml` |
+| Person / face detection (pluggable `Detector`, ncnn Vulkan backend) | **Planned (M3)** | The `Detector` interface exists (`include/detector.h`). **ncnn is not in the repo yet.** |
+| Temporal smoothing of boxes, video file output | Planned | |
+| Raspberry Pi 5 (V3DV) results | **Not measured yet** | |
+| Windows / macOS | Not supported | Linux-only (V4L2) |
 
-```
-Camera/Video Source
-    ↓
-FrameGrabber (CPU)
-    ↓ [zero-copy if possible]
-GPU Memory
-    ├─ Input Buffer (YUV420/RGB)
-    ├─ Compute Pipeline
-    │  └─ Pixelation Shader
-    └─ Output Buffer
-    ↓
-Display (GLFW + Vulkan)
-```
+### What "anonymize" means today
 
----
+| `--detector` | What gets hidden | Use |
+|---|---|---|
+| `full` *(default for camera/file input)* | the whole frame | privacy-safe default while there is no model |
+| `static:x,y,w,h;...` | fixed rectangles | e.g. a door or a desk in a fixed camera view |
+| `pattern` *(default for `--input test`)* | the test pattern's own moving subjects. This is an oracle for testing region anonymization, **not a detector**. | development and benchmarks |
+| `none` | nothing | debugging only |
 
-## Why Vulkan Compute?
+Pixelation with small blocks can sometimes be reversed by machine-learning models. `--mode fill` is the strongest mode, because nothing of the original survives inside a box. Every published result says which mode it was measured with.
 
-| Alternative | Issue |
-|------------|-------|
-| OpenCV CPU | 30 FPS @ 1080p = bottleneck |
-| CUDA | Vendor lock-in (NVIDIA only) |
-| OpenCL | Ecosystem dead |
-| **Vulkan** | ✅ Cross-GPU, low-level, <10ms latency |
+## Measured results
 
----
+Headless, synthetic test pattern, 1000 frames after 100 warm-up frames, block 16. These are GPU stage times from Vulkan timestamps. Raw CSVs, logs and device reports are in [`bench/results/`](bench/results); reproduce with `tools/bench.sh <name>`.
 
-## Project Structure
+**Machine:** AMD Ryzen 5 7640HS laptop, Ubuntu 25.10, kernel 6.17, balanced power profile.
 
-```
-ObscuraRT/
-├── CMakeLists.txt
-├── include/
-│   ├── vulkan_context.h       # Vulkan instance/device management
-│   ├── frame_grabber.h         # Input: camera/file
-│   ├── compute_pipeline.h      # GPU compute shaders
-│   └── display_pipeline.h      # Output: GLFW window
-├── src/
-│   ├── main.cpp
-│   ├── vulkan_context.cpp
-│   ├── frame_grabber.cpp
-│   ├── compute_pipeline.cpp
-│   └── display_pipeline.cpp
-├── shaders/
-│   ├── pixelation.comp         # Main compute shader
-│   ├── display.vert
-│   └── display.frag
-├── build/                       # (generated by CMake)
-└── README.md
-```
+| Device | Resolution | What's hidden | Upload | YUYV→RGBA | Anonymize | **GPU total p50 / p95** |
+|---|---|---|---:|---:|---:|---:|
+| RTX 4060 **Laptop** (NVIDIA 580.196.11) | 1280×720 | whole frame, pixelate | 0.149 | 0.009 | 0.129 | **0.289 / 0.296 ms** |
+| | 1920×1080 | whole frame, pixelate | 0.340 | 0.022 | 0.256 | **0.623 / 0.651 ms** |
+| | 1920×1080 | 3 regions, pixelate | 0.340 | 0.018 | 0.132 | **0.497 / 0.551 ms** |
+| | 1920×1080 | whole frame, fill | 0.336 | 0.024 | 0.208 | **0.571 / 0.592 ms** |
+| Radeon 760M iGPU (RADV, Mesa 25.2.8) | 1280×720 | whole frame, pixelate | 0.043 | 0.083 | 0.545 | **0.702 / 0.808 ms** |
+| | 1920×1080 | whole frame, pixelate | 0.107 | 0.196 | 1.497 | **1.845 / 2.629 ms** |
+| | 1920×1080 | 3 regions, pixelate | 0.111 | 0.221 | 0.820 | **1.194 / 1.639 ms** |
+| | 1920×1080 | whole frame, fill | 0.109 | 0.205 | 1.176 | **1.536 / 1.762 ms** |
 
----
+Stage columns are p50 in ms. How to read these:
+- They cover **GPU processing only**, not capture or display. Headless FPS in these runs (about 420 at 1080p) is capped by the CPU drawing the test pattern, so it is not a pipeline number.
+- On the discrete GPU, upload over PCIe is the largest stage. On the iGPU, upload is cheap (shared memory) and the anonymize pass dominates. That pass is the next optimization target (see good first issues).
+- **There is no detector in these numbers.** ML inference will be added as its own column, timed separately.
 
-## MVP Features (Current Phase)
+**Live webcam (RTX 4060 Laptop, HP True Vision FHD, YUYV 640×480, whole frame pixelated):** the GPU total p50 was 0.43 ms. Capture→submit p50 was 24.6 ms, measured from the driver's buffer timestamp, which includes the camera's USB transfer and exposure. The camera delivered about 15 fps in that room, under its nominal 30. This was a 90-frame headless check, not a protocol run, and no frames were stored.
 
-- ✅ Vulkan context + device selection
-- ✅ Test pattern frame generation (FrameGrabber)
-- ✅ Compute pipeline skeleton
-- ✅ Pixelation compute shader (GLSL)
-- ⏳ Display pipeline (GLFW window)
-- ⏳ Frame upload/download GPU memory
-- ⏳ Full shader execution & synchronization
+The Raspberry Pi 5 and the ncnn comparisons from the v2 plan are **not measured yet**.
 
----
+## Build
 
-## Build & Run
-
-### Prerequisites
+Tested on Ubuntu 25.10 (kernel 6.17) with NVIDIA 580.196.11, Mesa 25.2.8 (RADV and llvmpipe) and Vulkan loader 1.4.321.
 
 ```bash
-# Ubuntu/Debian
-sudo apt-get install \
-    vulkan-tools vulkan-headers libvulkan-dev \
-    libglfw3-dev libglfw3 \
-    libopencv-dev \
-    glslc
-
-# macOS (with homebrew)
-brew install vulkan-headers glfw opencv
+# Ubuntu / Debian
+sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev
+git clone https://github.com/WlayerX/ObscuraRT.git && cd ObscuraRT
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure     # GPU vs CPU reference self-test
 ```
 
-### Build
+Shaders are compiled to SPIR-V by CMake and embedded in the binary. There are no runtime shader files, so it runs from any directory. No OpenCV and no GLM.
+
+## Run
 
 ```bash
-cd ObscuraRT
-mkdir -p build && cd build
-cmake ..
-make -j$(nproc)
+./build/obscura_rt                                        # test pattern in a window, subjects pixelated
+./build/obscura_rt --side-by-side --outline               # raw | anonymized, with boxes drawn
+./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model yet)
+./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:200,100,240,280 --mode fill
+./build/obscura_rt --list-formats /dev/video0             # what the camera can deliver as YUYV
+./build/obscura_rt --headless --frames 1100 --warmup 100 --csv run.csv
+python3 tools/summarize.py run.csv
 ```
 
-### Run
+Window keys: **Space** anonymization on/off, **M** pixelate/fill, **+/-** block size, **B** box outlines, **S** side-by-side, **Q/Esc** quit. `--help` lists every option.
 
-```bash
-./obscura_rt
+> The side-by-side view and `--dump-raw` show unanonymized frames. Use them only for local debugging, and only with people who agreed to be filmed.
+
+## How it works
+
+```mermaid
+flowchart LR
+    CAM["USB webcam / raw file / test pattern"] --> CAP["capture<br/>(V4L2 mmap, YUYV)"]
+    subgraph CPU
+        CAP --> STG["memcpy → staging buffer<br/>(host-visible)"]
+        DET["Detector<br/>(full / static / pattern;<br/>ncnn planned)"]
+    end
+    subgraph GPU["GPU · one VkDevice · one queue"]
+        BUF["YUYV buffer<br/>(device-local)"]
+        CONV["compute: YUYV → RGBA"]
+        ANO["compute: pixelate / fill<br/>inside boxes"]
+        OUT["blit → swapchain<br/>vkQueuePresentKHR"]
+        BUF --> CONV --> ANO --> OUT
+    end
+    STG -->|"vkCmdCopyBuffer"| BUF
+    DET -->|"box list (SSBO)"| ANO
 ```
 
----
+- **Two frames in flight.** Every per-frame resource (staging, images, descriptor sets, command buffers, timestamp queries) is duplicated per slot, so frame N+1 is prepared while frame N runs on the GPU.
+- **Processing and output are separate batches** in one `vkQueueSubmit`. Waiting for a swapchain image therefore never shows up as "upload" time.
+- **The anonymize pass touches only blocks that intersect a box.** The output is first a `vkCmdCopyImage` of the input, then one invocation per image-aligned block averages or fills it. The cost follows the hidden area, and blocks don't "swim" as a box moves.
+- **Pixels stay on the GPU** after upload. Nothing is read back unless you ask for `--dump`.
 
-## Next Steps (V1 Roadmap)
+More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/MEASUREMENT.md](docs/MEASUREMENT.md).
 
-### Phase 1: Core MVP
-- [X] Complete display pipeline (swapchain, renderpass)
-- [X] GPU buffer allocation & memory barriers
-- [X] Compute shader execution + synchronization
-- [X] Real-time pixelation on test pattern
-- [X] FPS monitoring
+### What is and isn't Vulkan
 
-**Status:**  
-Phase 1 is fully completed. The application has a functional Vulkan render + compute pipeline with real-time processing and performance metrics.
+| Stage | Runs on | API |
+|---|---|---|
+| Capture | CPU | V4L2 |
+| Staging copy | CPU | `memcpy` into a mapped Vulkan buffer |
+| Upload | GPU (copy engine path) | `vkCmdCopyBuffer` |
+| YUYV → RGBA | GPU | Vulkan compute (ObscuraRT shader) |
+| Detection | CPU today (trivial); GPU planned | ncnn Vulkan backend (planned, not in the repo) |
+| Anonymize inside boxes | GPU | Vulkan compute (ObscuraRT shader) |
+| Display | GPU | `vkCmdBlitImage` + swapchain (GLFW window) |
 
-### Phase 2: Real Input
-- [ ] V4L2 webcam integration
-- [ ] YUV420 → RGBA conversion (GPU or CPU)
-- [ ] Frame metadata (width, height, timestamp)
+"Vulkan compute pipeline, no CUDA dependency" is accurate. "Pure Vulkan" is not: capture is V4L2 on the CPU, and inference will use ncnn.
 
-### Phase 3: Face Detection
-- [ ] Haar cascade or lightweight CNN
-- [ ] Selective pixelation (face region only)
-- [ ] Multi-face support
+### Why Vulkan compute
 
-### Phase 4: Advanced
-- [ ] Video file output (H.264/H.265)
-- [ ] Temporal smoothing (motion-aware blur)
-- [ ] CLI + config file
-- [ ] Performance profiling (GPU timestamps)
+- **Vendor-neutral.** The same SPIR-V runs on an NVIDIA dGPU, an AMD iGPU and Mesa's CPU driver (all three pass the self-test). The Raspberry Pi 5's V3DV driver is the next target.
+- **ncnn** has a mature Vulkan backend and is the export format Ultralytics recommends for the Raspberry Pi.
+- **Explicit control** over memory, barriers and queues, which "keep the frame on the GPU" requires.
+- **Costs, stated plainly:** much more code than an OpenCV or CUDA sample, fewer ready-made CV kernels, and driver behaviour that has to be measured on each device rather than assumed.
 
----
+## Roadmap
 
-## Technical Notes
+| Milestone | Target | Done when | State |
+|---|---|---|---|
+| M0 · Honest docs | 30 Nov 2026 | README, ROADMAP, BUILD and QUICKSTART agree with the code | ✅ |
+| M1 · Dispatch works | early Dec 2026 | staging → GPU, barriers, `vkCmdDispatch`, output in a window, GPU timestamps in a CSV | ✅ |
+| M2 · Real input | mid Dec 2026 | V4L2 mmap streaming, YUYV → RGB on the GPU, file replay for benchmarks | ✅ (YUYV only; MJPEG open) |
+| M3 · Detection on the shared device | mid–late Dec 2026 | ncnn Vulkan backend behind `Detector` on the same `VkDevice` (YOLO26n person first, YuNet face if conversion works) | ⏳ next |
+| M4 · Region anonymization from detections | late Dec 2026 | boxes from the model drive the existing region pass; person mode, face mode if a model is ready | GPU side ✅, model ⏳ |
+| M5 · First measured demo | 31 Dec 2026 | results for the RTX 4060 and the Pi 5 with raw logs; demo clip; release v0.2.0 | ⏳ |
+| Later | 2027 | permissive default detector, temporal smoothing, MJPEG, video file output, Vulkan Video encode | |
 
-### Memory Model
+Dates are targets, not promises. Details: [ROADMAP.md](ROADMAP.md).
 
-- **Zero-copy goal**: V4L2 mmap → GPU via VkBuffer mapped memory
-- **Fallback**: CPU staging buffer → GPU transfer
-- **Double-buffering**: Ping-pong textures for pipeline parallelism
+### Detector backends (planned)
 
-### Synchronization
+The pipeline talks to a small `Detector` interface (`include/detector.h`). Each model will be a separate backend running on ncnn's Vulkan backend. Models keep their own licenses, so the choice of backend matters:
 
-```
-Frame N-1: GPU compute
-Frame N:   CPU grab + memory barrier
-Frame N+1: GPU present
-```
+| Backend | Detects | Model license | Role |
+|---|---|---|---|
+| Ultralytics YOLO26n (`format=ncnn`) | person (COCO); faces only with a face-trained checkpoint | AGPL-3.0 or Ultralytics Enterprise | optional backend for the AGPL build |
+| YuNet (OpenCV Zoo) | faces | MIT (model folder); training code BSD-3-Clause | candidate permissive default (under evaluation) |
 
-Use:
-- `VkMemoryBarrier` between compute passes
-- `VkFence` for CPU-GPU sync
-- `VkSemaphore` for queue submissions
+Open items for YuNet: convert it from ONNX to ncnn and check its accuracy after conversion. Separately, check whether the WIDER FACE training data affects commercial use of the weights. The main technical risk is ncnn creating the `VkDevice` while ObscuraRT builds its own pipelines on it (`ncnn::VulkanDevice::vkdevice()`, `acquire_queue()`), so that will be validated first.
 
-### Shader Compilation
+## Good first issues
 
-GLSL → SPIR-V (via `glslc`):
+1. **Faster anonymize pass on iGPUs.** Today one invocation loops over a whole 16×16 block, and on the Radeon 760M this pass is 80% of GPU time at 1080p. Try one workgroup per block with a shared-memory reduction, then compare with `tools/bench.sh`.
+2. **MJPEG input.** Many webcams offer 720p and 1080p only as MJPEG. Decode on the CPU (libjpeg-turbo) as a first step, and time it as its own column.
+3. **On-screen HUD.** Stage times are currently shown only in the window title. Add a small bitmap-font overlay drawn by a compute pass.
+4. **`--fps` pacing for file replay**, so file runs can mimic a 30 fps camera.
+5. **Present timing.** If `VK_KHR_present_id` / `VK_KHR_present_wait` are available, add a "present completed" column.
 
-```bash
-glslc -o shaders/pixelation.comp.spv shaders/pixelation.comp
-```
+Issues and discussion are welcome now. **Pull requests can be merged only after the contributor agreement described under License exists.** See [CONTRIBUTING.md](CONTRIBUTING.md).
 
-CMake does this automatically.
+## Independence
 
----
-
-## Debugging
-
-### Validation Layers
-
-Enable in release builds:
-
-```cpp
-// In vulkan_context.cpp
-const char* validationLayers[] = {"VK_LAYER_KHRONOS_validation"};
-```
-
-### GPU Debug Tools
-
-```bash
-# Use RenderDoc or NVIDIA Nsight
-renderdoc ./build/obscura_rt
-```
-
-### Logs
-
-All components emit `[ComponentName]` prefixed logs to stdout.
-
----
-
-## Performance Targets
-
-- **Latency**: <15ms per frame @ 1080p
-- **Throughput**: 60+ FPS @ 1080p
-- **GPU Memory**: <500 MB
-- **CPU Usage**: <20% (frame grab + sync)
-
----
-
-## Contributing
-
-1. Follow C++20 standard
-2. Use `vk::` prefix for Vulkan types (optional; currently using raw Vulkan)
-3. Validate shaders with `glslangValidator`
-4. Test on iGPU + discrete GPU
-
----
+ObscuraRT is a personal project developed under Pyrena Software, my independent, unincorporated software studio. This repository contains no code, data or models from the İMÜ SİHA (Teknofest) team or any other team I belong to.
 
 ## License
 
-This project is licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**.
+**In one line:** the core is AGPL-3.0, a commercial license is planned, and bundled models keep their own licenses.
 
-You are free to use, modify, and distribute this software, including for **commercial purposes**,  
-**provided that** any modified version or service using this software is also licensed under AGPL-3.0
-and the **complete corresponding source code is made available**.
+ObscuraRT is licensed under the GNU Affero General Public License v3.0 (see [LICENSE](LICENSE)). If you run a modified version as a network service, the AGPL requires you to offer its complete source to the users of that service.
 
----
+**Commercial license (planned).** A separate commercial license is planned for organizations that cannot accept AGPL-3.0 terms. Two limits apply:
+- It can only cover code whose copyright I hold, or that contributors have licensed to me for relicensing. No external pull request will be merged until a contributor license agreement (CLA) is in place.
+- It does not cover third-party components. Ultralytics states that YOLO models, including trained and fine-tuned ones, fall under AGPL-3.0 unless an Ultralytics Enterprise License is obtained, so the YOLO26n backend stays AGPL-only. The commercial path therefore depends on a permissively licensed detector, and YuNet (MIT) is being evaluated for this. ncnn is BSD-3-Clause.
 
-## Network Use Disclosure (AGPL Notice)
+This section is general information, not legal advice. For licensing questions, open an issue.
 
-If you run this software as a **network service** (e.g. SaaS, web app, API, hosted service),
-you are required to provide the **complete source code** of your modified version
-to all users interacting with it over the network, as required by the AGPL-3.0.
-
----
-
-## References
-
-- [Vulkan Specification](https://www.khronos.org/vulkan/)
-- [GLFW](https://www.glfw.org/)
-- [OpenCV](https://opencv.org/)
-
-## Contributing
-
-By contributing to this project, you agree that your contributions
-will be licensed under the **AGPL-3.0**, unless explicitly stated otherwise
-
-## Disclaimer
-
-This software is provided **"as is"**, without warranty of any kind.
-See the AGPL-3.0 license for details.
-
-## Commercial Licensing
-
-If you require a license that does not impose AGPL-3.0 obligations
-(e.g. closed-source or proprietary use), please contact the author.
-
-## Copyright
-
-Copyright © 2025 Semih Taha Aksoy (aka WlayerX)
-
-Original authorship and copyright notices **must be preserved**
-in all copies and derived works, as required by the license.
+Copyright © 2025–2026 Semih Taha Aksoy (WlayerX). Original copyright notices must be preserved, as the license requires.

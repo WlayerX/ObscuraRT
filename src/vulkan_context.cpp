@@ -1,275 +1,370 @@
-// ObscuraRT - Real-Time Video Anonymization
-// Copyright (C) 2025 Semih Taha Aksoy (WlayerX)
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License v3.0.
+// ObscuraRT - on-device video anonymization with Vulkan compute
+// Copyright (C) 2025-2026 Semih Taha Aksoy (WlayerX)
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #include "vulkan_context.h"
-#include <iostream>
-#include <vector>
-#include <cstring>
-#include <set>
 
-// Debug callback
-static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
-    VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
-    VkDebugUtilsMessageTypeFlagsEXT messageType,
-    const VkDebugUtilsMessengerCallbackDataEXT* pCallbackData,
-    void* pUserData) {
-    
-    if (messageSeverity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
-        std::cerr << "[VK] " << pCallbackData->pMessage << std::endl;
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <iostream>
+
+namespace obscura {
+
+const char* vkResultName(VkResult r) {
+    switch (r) {
+#define CASE(x) case x: return #x
+        CASE(VK_SUCCESS); CASE(VK_NOT_READY); CASE(VK_TIMEOUT); CASE(VK_INCOMPLETE);
+        CASE(VK_SUBOPTIMAL_KHR); CASE(VK_ERROR_OUT_OF_HOST_MEMORY);
+        CASE(VK_ERROR_OUT_OF_DEVICE_MEMORY); CASE(VK_ERROR_INITIALIZATION_FAILED);
+        CASE(VK_ERROR_DEVICE_LOST); CASE(VK_ERROR_MEMORY_MAP_FAILED);
+        CASE(VK_ERROR_LAYER_NOT_PRESENT); CASE(VK_ERROR_EXTENSION_NOT_PRESENT);
+        CASE(VK_ERROR_FEATURE_NOT_PRESENT); CASE(VK_ERROR_INCOMPATIBLE_DRIVER);
+        CASE(VK_ERROR_FORMAT_NOT_SUPPORTED); CASE(VK_ERROR_SURFACE_LOST_KHR);
+        CASE(VK_ERROR_OUT_OF_DATE_KHR); CASE(VK_ERROR_NATIVE_WINDOW_IN_USE_KHR);
+#undef CASE
+        default: return "VkResult(unknown)";
     }
+}
+
+uint64_t monotonicNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+}
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+                                                    VkDebugUtilsMessageTypeFlagsEXT,
+                                                    const VkDebugUtilsMessengerCallbackDataEXT* data,
+                                                    void*) {
+    const char* tag = severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warn";
+    std::cerr << "[validation " << tag << "] " << data->pMessage << "\n";
     return VK_FALSE;
 }
 
-VulkanContext::VulkanContext() {
+static const char* deviceTypeName(VkPhysicalDeviceType t) {
+    switch (t) {
+        case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return "discrete";
+        case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return "integrated";
+        case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return "virtual";
+        case VK_PHYSICAL_DEVICE_TYPE_CPU: return "cpu";
+        default: return "other";
+    }
+}
+
+static std::string driverString(const VkPhysicalDeviceProperties& p) {
+    char buf[64];
+    uint32_t v = p.driverVersion;
+    if (p.vendorID == 0x10DE) {  // NVIDIA packs 10.8.8.6
+        std::snprintf(buf, sizeof buf, "%u.%u.%u", (v >> 22) & 0x3ff, (v >> 14) & 0xff, (v >> 6) & 0xff);
+    } else {
+        std::snprintf(buf, sizeof buf, "%u.%u.%u", VK_API_VERSION_MAJOR(v), VK_API_VERSION_MINOR(v),
+                      VK_API_VERSION_PATCH(v));
+    }
+    return buf;
+}
+
+static bool hasExtension(VkPhysicalDevice pd, const char* name) {
+    uint32_t n = 0;
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    vkEnumerateDeviceExtensionProperties(pd, nullptr, &n, exts.data());
+    for (auto& e : exts)
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    return false;
+}
+
+static bool hasLayer(const char* name) {
+    uint32_t n = 0;
+    vkEnumerateInstanceLayerProperties(&n, nullptr);
+    std::vector<VkLayerProperties> layers(n);
+    vkEnumerateInstanceLayerProperties(&n, layers.data());
+    for (auto& l : layers)
+        if (std::strcmp(l.layerName, name) == 0) return true;
+    return false;
+}
+
+void VulkanContext::listDevices() {
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.apiVersion = VK_API_VERSION_1_2;
+    VkInstanceCreateInfo ci{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ci.pApplicationInfo = &app;
+    VkInstance inst;
+    VK_CHECK(vkCreateInstance(&ci, nullptr, &inst));
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(inst, &n, nullptr);
+    std::vector<VkPhysicalDevice> devs(n);
+    vkEnumeratePhysicalDevices(inst, &n, devs.data());
+    for (uint32_t i = 0; i < n; ++i) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        std::printf("  [%u] %s (%s, driver %s, Vulkan %u.%u)\n", i, p.deviceName, deviceTypeName(p.deviceType),
+                    driverString(p).c_str(), VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion));
+    }
+    vkDestroyInstance(inst, nullptr);
+}
+
+VulkanContext::VulkanContext(const ContextOptions& opts) {
+    // ---- instance
+    std::vector<const char*> exts = opts.instance_extensions;
+    std::vector<const char*> layers;
+    bool validation = opts.validation;
+    if (validation && !hasLayer("VK_LAYER_KHRONOS_validation")) {
+        std::cerr << "[vulkan] validation requested but VK_LAYER_KHRONOS_validation is not installed\n";
+        validation = false;
+    }
+    if (validation) {
+        layers.push_back("VK_LAYER_KHRONOS_validation");
+        exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    }
+
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "ObscuraRT";
+    app.applicationVersion = VK_MAKE_API_VERSION(0, 0, 2, 0);
+    app.pEngineName = "ObscuraRT";
+    app.apiVersion = VK_API_VERSION_1_2;
+
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = uint32_t(exts.size());
+    ici.ppEnabledExtensionNames = exts.data();
+    ici.enabledLayerCount = uint32_t(layers.size());
+    ici.ppEnabledLayerNames = layers.data();
+    VK_CHECK(vkCreateInstance(&ici, nullptr, &instance_));
+
+    if (validation) {
+        auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+            instance_, "vkCreateDebugUtilsMessengerEXT");
+        VkDebugUtilsMessengerCreateInfoEXT mci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        mci.messageSeverity =
+            VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
+                          VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+                          VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        mci.pfnUserCallback = debugCallback;
+        if (create) VK_CHECK(create(instance_, &mci, nullptr, &messenger_));
+    }
+
+    // ---- physical device + queue family (graphics + compute [+ present])
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(instance_, &n, nullptr);
+    if (n == 0) throw std::runtime_error("no Vulkan devices found");
+    std::vector<VkPhysicalDevice> devs(n);
+    vkEnumeratePhysicalDevices(instance_, &n, devs.data());
+
+    auto pickFamily = [&](VkPhysicalDevice pd) -> uint32_t {
+        if (opts.need_swapchain && !hasExtension(pd, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) return UINT32_MAX;
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> fams(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qn, fams.data());
+        for (uint32_t i = 0; i < qn; ++i) {
+            const VkQueueFlags need = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if ((fams[i].queueFlags & need) != need) continue;
+            if (opts.present_support && !opts.present_support(instance_, pd, i)) continue;
+            return i;
+        }
+        return UINT32_MAX;
+    };
+
+    if (opts.device_index >= 0) {
+        if (uint32_t(opts.device_index) >= n) throw std::runtime_error("--device index out of range");
+        physical_device_ = devs[opts.device_index];
+        queue_family_ = pickFamily(physical_device_);
+        if (queue_family_ == UINT32_MAX)
+            throw std::runtime_error("selected device has no graphics+compute(+present) queue");
+    } else {
+        // discrete > integrated > virtual > cpu
+        auto rank = [](VkPhysicalDeviceType t) {
+            switch (t) {
+                case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 0;
+                case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 1;
+                case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+                case VK_PHYSICAL_DEVICE_TYPE_CPU: return 3;
+                default: return 4;
+            }
+        };
+        int best = 99;
+        for (auto pd : devs) {
+            VkPhysicalDeviceProperties p;
+            vkGetPhysicalDeviceProperties(pd, &p);
+            uint32_t fam = pickFamily(pd);
+            if (fam == UINT32_MAX) continue;
+            if (rank(p.deviceType) < best) {
+                best = rank(p.deviceType);
+                physical_device_ = pd;
+                queue_family_ = fam;
+            }
+        }
+        if (!physical_device_) throw std::runtime_error("no suitable Vulkan device");
+    }
+
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(physical_device_, &props);
+    vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props_);
+    {
+        uint32_t qn = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qn, nullptr);
+        std::vector<VkQueueFamilyProperties> fams(qn);
+        vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &qn, fams.data());
+        info_.timestamp_valid_bits = fams[queue_family_].timestampValidBits;
+    }
+    info_.name = props.deviceName;
+    info_.driver = driverString(props);
+    info_.type = deviceTypeName(props.deviceType);
+    info_.api_version = props.apiVersion;
+    info_.vendor_id = props.vendorID;
+    info_.timestamp_period_ns = props.limits.timestampPeriod;
+
+    // ---- logical device
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = queue_family_;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    std::vector<const char*> dev_exts;
+    if (opts.need_swapchain) dev_exts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = uint32_t(dev_exts.size());
+    dci.ppEnabledExtensionNames = dev_exts.data();
+    VK_CHECK(vkCreateDevice(physical_device_, &dci, nullptr, &device_));
+    vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = queue_family_;
+    VK_CHECK(vkCreateCommandPool(device_, &pci, nullptr, &command_pool_));
 }
 
 VulkanContext::~VulkanContext() {
-    cleanup();
-}
-
-void VulkanContext::init() {
-    createInstance();
-    setupDebugMessenger();
-    selectPhysicalDevice();
-    createLogicalDevice();
-    createCommandPool();
-    std::cout << "[Vulkan] Context initialized successfully" << std::endl;
-}
-
-void VulkanContext::cleanup() {
-    if (device_ != VK_NULL_HANDLE) {
-        if (command_pool_ != VK_NULL_HANDLE) {
-            vkDestroyCommandPool(device_, command_pool_, nullptr);
-        }
+    if (device_) {
+        vkDeviceWaitIdle(device_);
+        vkDestroyCommandPool(device_, command_pool_, nullptr);
         vkDestroyDevice(device_, nullptr);
     }
-    
-    if (instance_ != VK_NULL_HANDLE) {
-        if (debug_messenger_ != VK_NULL_HANDLE) {
-            auto destroyFunc = (PFN_vkDestroyDebugUtilsMessengerEXT)
-                vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT");
-            if (destroyFunc) {
-                destroyFunc(instance_, debug_messenger_, nullptr);
-            }
-        }
-        vkDestroyInstance(instance_, nullptr);
+    if (messenger_) {
+        auto destroy = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(
+            instance_, "vkDestroyDebugUtilsMessengerEXT");
+        if (destroy) destroy(instance_, messenger_, nullptr);
     }
+    if (instance_) vkDestroyInstance(instance_, nullptr);
 }
 
-std::vector<const char*> VulkanContext::getRequiredExtensions() {
-    std::vector<const char*> extensions;
-    
-#ifdef NDEBUG
-    // Release: no validation layers
-#else
-    // Debug: enable validation
-    extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-#endif
-    
-    return extensions;
+uint32_t VulkanContext::findMemoryType(uint32_t bits, VkMemoryPropertyFlags required,
+                                       VkMemoryPropertyFlags preferred) const {
+    for (int pass = 0; pass < 2; ++pass) {
+        VkMemoryPropertyFlags want = pass == 0 ? (required | preferred) : required;
+        for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i)
+            if ((bits & (1u << i)) && (mem_props_.memoryTypes[i].propertyFlags & want) == want) return i;
+    }
+    throw std::runtime_error("no suitable memory type");
 }
 
-void VulkanContext::createInstance() {
-    VkApplicationInfo appInfo{};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "ObscuraRT";
-    appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-    appInfo.pEngineName = "ObscuraRT";
-    appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
-    appInfo.apiVersion = VK_API_VERSION_1_2;
-    
-    auto extensions = getRequiredExtensions();
-    
-    const char* validationLayers[] = {"VK_LAYER_KHRONOS_validation"};
-    uint32_t layerCount = 0;
-#ifndef NDEBUG
-    layerCount = 1;
-#endif
-    
-    VkInstanceCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    createInfo.pApplicationInfo = &appInfo;
-    createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
-    createInfo.ppEnabledExtensionNames = extensions.data();
-    createInfo.enabledLayerCount = layerCount;
-    createInfo.ppEnabledLayerNames = layerCount > 0 ? validationLayers : nullptr;
-    
-    if (vkCreateInstance(&createInfo, nullptr, &instance_) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to create Vulkan instance");
-    }
+Buffer VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible,
+                                   bool prefer_cached) const {
+    Buffer b;
+    b.size = size;
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = size;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VK_CHECK(vkCreateBuffer(device_, &ci, nullptr, &b.buffer));
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device_, b.buffer, &req);
+    VkMemoryPropertyFlags required = host_visible
+        ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+        : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    VkMemoryPropertyFlags preferred = prefer_cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, required, preferred);
+    VK_CHECK(vkAllocateMemory(device_, &ai, nullptr, &b.memory));
+    VK_CHECK(vkBindBufferMemory(device_, b.buffer, b.memory, 0));
+    if (host_visible) VK_CHECK(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &b.mapped));
+    return b;
 }
 
-void VulkanContext::setupDebugMessenger() {
-#ifndef NDEBUG
-    auto createFunc = (PFN_vkCreateDebugUtilsMessengerEXT)
-        vkGetInstanceProcAddr(instance_, "vkCreateDebugUtilsMessengerEXT");
-    
-    if (!createFunc) return;
-    
-    VkDebugUtilsMessengerCreateInfoEXT createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT;
-    createInfo.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
-                                  VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
-    createInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
-                             VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
-                             VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
-    createInfo.pfnUserCallback = debugCallback;
-    
-    if (createFunc(instance_, &createInfo, nullptr, &debug_messenger_) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to set up debug messenger");
-    }
-#endif
+void VulkanContext::destroyBuffer(Buffer& b) const {
+    if (b.mapped) vkUnmapMemory(device_, b.memory);
+    if (b.buffer) vkDestroyBuffer(device_, b.buffer, nullptr);
+    if (b.memory) vkFreeMemory(device_, b.memory, nullptr);
+    b = Buffer{};
 }
 
-bool VulkanContext::isDeviceSuitable(VkPhysicalDevice device) {
-    // Get queue families
-    uint32_t queueFamilyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, nullptr);
-    std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(device, &queueFamilyCount, queueFamilies.data());
-    
-    bool hasComputeQueue = false;
-    for (uint32_t i = 0; i < queueFamilyCount; i++) {
-        if (queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT) {
-            hasComputeQueue = true;
-            break;
-        }
-    }
-    
-    // Check for required extensions
-    uint32_t extensionCount = 0;
-    vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, nullptr);
-    std::vector<VkExtensionProperties> extensions(extensionCount);
-    vkEnumerateDeviceExtensionProperties(device, nullptr, &extensionCount, extensions.data());
-    
-    bool hasSwapchainExt = false;
-    for (const auto& ext : extensions) {
-        if (strcmp(ext.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
-            hasSwapchainExt = true;
-            break;
-        }
-    }
-    
-    return hasComputeQueue && hasSwapchainExt;
+Image VulkanContext::createImage(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage) const {
+    Image img;
+    img.width = w;
+    img.height = h;
+    img.format = format;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = format;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(device_, &ci, nullptr, &img.image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(device_, img.image, &req);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VK_CHECK(vkAllocateMemory(device_, &ai, nullptr, &img.memory));
+    VK_CHECK(vkBindImageMemory(device_, img.image, img.memory, 0));
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = img.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(device_, &vci, nullptr, &img.view));
+    return img;
 }
 
-void VulkanContext::selectPhysicalDevice() {
-    uint32_t deviceCount = 0;
-    vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
-    
-    if (deviceCount == 0) {
-        throw std::runtime_error("Failed to find GPUs with Vulkan support");
-    }
-    
-    std::vector<VkPhysicalDevice> devices(deviceCount);
-    vkEnumeratePhysicalDevices(instance_, &deviceCount, devices.data());
-    
-    // Prefer discrete GPU
-    for (auto device : devices) {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(device, &props);
-        
-        if (isDeviceSuitable(device)) {
-            if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
-                physical_device_ = device;
-                std::cout << "[Vulkan] Selected GPU: " << props.deviceName << std::endl;
-                return;
-            }
-        }
-    }
-    
-    // Fallback to any suitable device
-    for (auto device : devices) {
-        if (isDeviceSuitable(device)) {
-            physical_device_ = device;
-            VkPhysicalDeviceProperties props;
-            vkGetPhysicalDeviceProperties(device, &props);
-            std::cout << "[Vulkan] Selected GPU (integrated): " << props.deviceName << std::endl;
-            return;
-        }
-    }
-    
-    throw std::runtime_error("Failed to find suitable GPU");
+void VulkanContext::destroyImage(Image& img) const {
+    if (img.view) vkDestroyImageView(device_, img.view, nullptr);
+    if (img.image) vkDestroyImage(device_, img.image, nullptr);
+    if (img.memory) vkFreeMemory(device_, img.memory, nullptr);
+    img = Image{};
 }
 
-void VulkanContext::createLogicalDevice() {
-    // Find queue families
-    uint32_t queueFamilyCount = 0;
-    vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &queueFamilyCount, nullptr);
-    std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
-    vkGetPhysicalDeviceQueueFamilyProperties(physical_device_, &queueFamilyCount, queueFamilies.data());
-    
-    compute_queue_family_ = 0;
-    present_queue_family_ = 0;
-    
-    for (uint32_t i = 0; i < queueFamilyCount; i++) {
-        if ((queueFamilies[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && compute_queue_family_ == 0) {
-            compute_queue_family_ = i;
-        }
-        // For MVP: present_queue_family_ same as compute
-        present_queue_family_ = compute_queue_family_;
-    }
-    
-    // Device queues
-    std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
-    std::set<uint32_t> uniqueQueueFamilies = {compute_queue_family_, present_queue_family_};
-    
-    float queuePriority = 1.0f;
-    for (uint32_t queueFamily : uniqueQueueFamilies) {
-        VkDeviceQueueCreateInfo queueCreateInfo{};
-        queueCreateInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-        queueCreateInfo.queueFamilyIndex = queueFamily;
-        queueCreateInfo.queueCount = 1;
-        queueCreateInfo.pQueuePriorities = &queuePriority;
-        queueCreateInfos.push_back(queueCreateInfo);
-    }
-    
-    // Device features
-    VkPhysicalDeviceFeatures deviceFeatures{};
-    
-    // Device extensions
-    const char* deviceExtensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-    
-    VkDeviceCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    createInfo.queueCreateInfoCount = static_cast<uint32_t>(queueCreateInfos.size());
-    createInfo.pQueueCreateInfos = queueCreateInfos.data();
-    createInfo.pEnabledFeatures = &deviceFeatures;
-    createInfo.enabledExtensionCount = 1;
-    createInfo.ppEnabledExtensionNames = deviceExtensions;
-    createInfo.enabledLayerCount = 0;
-    
-    if (vkCreateDevice(physical_device_, &createInfo, nullptr, &device_) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to create logical device");
-    }
-    
-    vkGetDeviceQueue(device_, compute_queue_family_, 0, &compute_queue_);
-    vkGetDeviceQueue(device_, present_queue_family_, 0, &present_queue_);
+VkShaderModule VulkanContext::createShaderModule(const uint32_t* code, size_t size_bytes) const {
+    VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    ci.codeSize = size_bytes;
+    ci.pCode = code;
+    VkShaderModule m;
+    VK_CHECK(vkCreateShaderModule(device_, &ci, nullptr, &m));
+    return m;
 }
 
-void VulkanContext::createCommandPool() {
-    VkCommandPoolCreateInfo poolInfo{};
-    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    poolInfo.queueFamilyIndex = compute_queue_family_;
-    poolInfo.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    
-    if (vkCreateCommandPool(device_, &poolInfo, nullptr, &command_pool_) != VK_SUCCESS) {
-        throw std::runtime_error("Failed to create command pool");
-    }
+VkCommandBuffer VulkanContext::beginOneShot() const {
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = command_pool_;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    VkCommandBuffer cmd;
+    VK_CHECK(vkAllocateCommandBuffers(device_, &ai, &cmd));
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VK_CHECK(vkBeginCommandBuffer(cmd, &bi));
+    return cmd;
 }
 
-uint32_t VulkanContext::findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const {
-    VkPhysicalDeviceMemoryProperties memProperties;
-    vkGetPhysicalDeviceMemoryProperties(physical_device_, &memProperties);
-    
-    for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
-        if ((typeFilter & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties) {
-            return i;
-        }
-    }
-    
-    throw std::runtime_error("Failed to find suitable memory type");
+void VulkanContext::endOneShot(VkCommandBuffer cmd) const {
+    VK_CHECK(vkEndCommandBuffer(cmd));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    VK_CHECK(vkQueueSubmit(queue_, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(queue_));
+    vkFreeCommandBuffers(device_, command_pool_, 1, &cmd);
 }
+
+}  // namespace obscura

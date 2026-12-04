@@ -3,7 +3,6 @@ CompileFlags:
   CompilationDatabase: build/
   Add:
     - "-I${workspaceFolder}/include"
-    - "-I${workspaceFolder}/third_party/glm"
 
 InlayHints:
   Enabled: true
