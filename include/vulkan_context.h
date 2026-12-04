@@ -1,70 +1,117 @@
-// ObscuraRT - Real-Time Video Anonymization
-// Copyright (C) 2025 Semih Taha Aksoy (WlayerX)
-//
-// This program is free software: you can redistribute it and/or modify
-// it under the terms of the GNU Affero General Public License v3.0.
+// ObscuraRT - on-device video anonymization with Vulkan compute
+// Copyright (C) 2025-2026 Semih Taha Aksoy (WlayerX)
+// SPDX-License-Identifier: AGPL-3.0-only
 
 #pragma once
 
 #include <vulkan/vulkan.h>
-#include <vector>
-#include <memory>
-#include <cstdint>
 
-/**
- * @brief Encapsulates Vulkan instance, device, and queue management.
- *
- * Responsibilities:
- * - Instance creation with validation layers
- * - Physical device selection
- * - Logical device + queue creation
- * - Memory management utilities
- */
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace obscura {
+
+const char* vkResultName(VkResult r);
+
+#define VK_CHECK(expr)                                                              \
+    do {                                                                            \
+        VkResult vk_check_result_ = (expr);                                         \
+        if (vk_check_result_ != VK_SUCCESS)                                         \
+            throw std::runtime_error(std::string(#expr " -> ") +                    \
+                                     ::obscura::vkResultName(vk_check_result_));    \
+    } while (0)
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    void* mapped = nullptr;  // non-null for host-visible buffers
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+};
+
+struct ContextOptions {
+    int device_index = -1;                     // -1: prefer a discrete GPU
+    bool validation = false;                   // enable VK_LAYER_KHRONOS_validation
+    std::vector<const char*> instance_extensions;  // e.g. from glfwGetRequiredInstanceExtensions
+    bool need_swapchain = false;
+    // Optional: returns true if queue family `family` of `device` can present.
+    bool (*present_support)(VkInstance, VkPhysicalDevice, uint32_t family) = nullptr;
+};
+
+struct DeviceInfo {
+    std::string name;
+    std::string driver;
+    std::string type;
+    uint32_t api_version = 0;
+    uint32_t vendor_id = 0;
+    float timestamp_period_ns = 0.0f;  // ns per timestamp tick
+    uint32_t timestamp_valid_bits = 0;  // 0 => no timestamps on our queue
+};
+
+/// Vulkan instance, physical/logical device and one queue that supports
+/// graphics + compute (+ present when a window is used). Owns a command pool.
 class VulkanContext {
 public:
-    VulkanContext();
+    explicit VulkanContext(const ContextOptions& opts);
     ~VulkanContext();
-    
-    // Non-copyable
     VulkanContext(const VulkanContext&) = delete;
     VulkanContext& operator=(const VulkanContext&) = delete;
-    
-    // Initialization
-    void init();
-    void cleanup();
-    
-    // Getters
-    VkInstance getInstance() const { return instance_; }
-    VkPhysicalDevice getPhysicalDevice() const { return physical_device_; }
-    VkDevice getDevice() const { return device_; }
-    VkQueue getComputeQueue() const { return compute_queue_; }
-    VkQueue getPresentQueue() const { return present_queue_; }
-    uint32_t getComputeQueueFamily() const { return compute_queue_family_; }
-    uint32_t getPresentQueueFamily() const { return present_queue_family_; }
-    VkCommandPool getCommandPool() const { return command_pool_; }
-    
-    // Memory allocation
-    uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) const;
-    
+
+    static void listDevices();
+
+    VkInstance instance() const { return instance_; }
+    VkPhysicalDevice physicalDevice() const { return physical_device_; }
+    VkDevice device() const { return device_; }
+    VkQueue queue() const { return queue_; }
+    uint32_t queueFamily() const { return queue_family_; }
+    VkCommandPool commandPool() const { return command_pool_; }
+    const DeviceInfo& info() const { return info_; }
+
+    Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible,
+                        bool prefer_cached = false) const;
+    void destroyBuffer(Buffer& b) const;
+
+    Image createImage(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage) const;
+    void destroyImage(Image& img) const;
+
+    VkShaderModule createShaderModule(const uint32_t* code, size_t size_bytes) const;
+
+    /// Records with `fn`, submits, waits. For one-off setup work only.
+    template <class F>
+    void immediate(F&& fn) const {
+        VkCommandBuffer cmd = beginOneShot();
+        fn(cmd);
+        endOneShot(cmd);
+    }
+
 private:
     VkInstance instance_ = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
-    VkQueue compute_queue_ = VK_NULL_HANDLE;
-    VkQueue present_queue_ = VK_NULL_HANDLE;
-    uint32_t compute_queue_family_ = UINT32_MAX;
-    uint32_t present_queue_family_ = UINT32_MAX;
+    VkQueue queue_ = VK_NULL_HANDLE;
+    uint32_t queue_family_ = UINT32_MAX;
     VkCommandPool command_pool_ = VK_NULL_HANDLE;
-    
-    // Validation
-    VkDebugUtilsMessengerEXT debug_messenger_ = VK_NULL_HANDLE;
-    
-    // Initialization helpers
-    void createInstance();
-    void setupDebugMessenger();
-    void selectPhysicalDevice();
-    void createLogicalDevice();
-    void createCommandPool();
-    std::vector<const char*> getRequiredExtensions();
-    bool isDeviceSuitable(VkPhysicalDevice device);
+    VkPhysicalDeviceMemoryProperties mem_props_{};
+    DeviceInfo info_;
+
+    uint32_t findMemoryType(uint32_t type_bits, VkMemoryPropertyFlags required,
+                            VkMemoryPropertyFlags preferred) const;
+    VkCommandBuffer beginOneShot() const;
+    void endOneShot(VkCommandBuffer cmd) const;
 };
+
+/// CLOCK_MONOTONIC in nanoseconds (same clock V4L2 uses for buffer timestamps).
+uint64_t monotonicNs();
+
+}  // namespace obscura

@@ -44,3 +44,10 @@ Thumbs.db
 # Python cache
 __pycache__/
 *.pyc
+
+# Benchmark logs are evidence: keep them
+!bench/results/**/*.log
+
+# Local captures and dumps (may show people)
+*.yuyv
+*.ppm

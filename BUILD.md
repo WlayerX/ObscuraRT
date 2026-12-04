@@ -1,164 +1,50 @@
-# Build Instructions
+# Building ObscuraRT
 
-## Quick Start
+Linux only. Capture uses V4L2, and CMake stops on other systems.
 
-```bash
-mkdir -p build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release ..
-make -j$(nproc)
-./obscura_rt
-```
+## Dependencies
 
-## Detailed Setup
+| Package (Ubuntu/Debian) | Why |
+|---|---|
+| `build-essential`, `cmake` (≥ 3.20) | C++20 compiler and build |
+| `libvulkan-dev` | Vulkan headers and loader |
+| `glslc` | GLSL → SPIR-V at build time (shaders are embedded in the binary) |
+| `libglfw3-dev` (≥ 3.3) | window + Vulkan surface |
+| a Vulkan driver | NVIDIA proprietary, Mesa RADV/ANV, or `mesa-vulkan-drivers` (lavapipe, CPU) |
 
-### 1. Install Dependencies
-
-#### Linux (Ubuntu 22.04)
-
-```bash
-sudo apt-get update
-sudo apt-get install -y \
-    build-essential cmake git \
-    vulkan-tools libvulkan-dev vulkan-headers \
-    libglfw3-dev \
-    libopencv-dev \
-    glslc
-```
-
-#### macOS
+Optional: `vulkan-tools` (`vulkaninfo`, used by `tools/device_report.sh`), `vulkan-validationlayers` (for `--validation`), `glslang-tools` (CI shader check).
 
 ```bash
-brew install cmake glfw vulkan-loader vulkan-headers opencv glslang
+sudo apt-get install build-essential cmake libvulkan-dev glslc libglfw3-dev
 ```
 
-#### Windows (MSVC + vcpkg)
+OpenCV and GLM were dependencies of earlier versions and are no longer needed.
+
+## Build and test
 
 ```bash
-# With vcpkg installed:
-vcpkg install vulkan:x64-windows glfw3:x64-windows opencv:x64-windows
-cmake -B build -DCMAKE_TOOLCHAIN_FILE="[vcpkg]/scripts/buildsystems/vcpkg.cmake"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j"$(nproc)"
+ctest --test-dir build --output-on-failure
 ```
 
-### 2. Clone & Configure
+`obscura_selftest` runs the GPU pipeline on random frames and compares the results with a CPU reference. It checks YUYV→RGBA within ±1 per channel, the anonymize output, that fill covers every box pixel, and that pixels outside boxes are unchanged. Use `--device N` to pick a GPU, and `--validation` for validation layers.
 
-```bash
-cd ObscuraRT
-mkdir -p build
-cd build
-```
+Tested on Ubuntu 25.10 with:
+- NVIDIA GeForce RTX 4060 Laptop GPU, driver 580.196.11
+- AMD Radeon 760M (RADV, Mesa 25.2.8)
+- llvmpipe (Mesa 25.2.8), the same driver family CI uses (lavapipe)
 
-### 3. Build
+## CMake options
 
-```bash
-# Debug
-cmake -DCMAKE_BUILD_TYPE=Debug ..
-make -j$(nproc) VERBOSE=1
+| Option | Default | |
+|---|---|---|
+| `OBSCURA_BUILD_TESTS` | `ON` | build `obscura_selftest` and register it with CTest |
+| `CMAKE_BUILD_TYPE` | `Release` | |
 
-# Release (optimized)
-cmake -DCMAKE_BUILD_TYPE=Release ..
-make -j$(nproc)
-```
+## Troubleshooting
 
-### 4. Validation
-
-```bash
-# Check Vulkan availability
-vulkaninfo
-
-# Run with validation layers
-VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation ./obscura_rt
-```
-
-### 5. Troubleshooting
-
-#### "glslc not found"
-
-```bash
-# Install Vulkan SDK from https://vulkan.lunarg.com/
-# Or use your package manager's glslang
-sudo apt-get install glslang-tools
-```
-
-#### "Vulkan libraries not found"
-
-```bash
-# Set library path explicitly
-export LD_LIBRARY_PATH=/usr/local/lib:/usr/lib:$LD_LIBRARY_PATH
-```
-
-#### GPU not detected
-
-```bash
-# Check GPU drivers
-lspci | grep -i vga
-vulkaninfo | grep "GPU"
-```
-
----
-
-## Development Workflow
-
-### Build & Test Loop
-
-```bash
-cd build
-cmake .. && make -j$(nproc) && ./obscura_rt
-```
-
-### Shader Recompilation
-
-```bash
-# Manual compilation (CMake does this)
-glslc ../shaders/pixelation.comp -o shaders/pixelation.comp.spv
-
-# Or trigger full rebuild
-cmake .. && make clean && make -j$(nproc)
-```
-
-### Enable Address Sanitizer (ASan)
-
-```bash
-cmake -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON ..
-make -j$(nproc)
-```
-
----
-
-## Performance Profiling
-
-### GPU Timeline
-
-```bash
-# Using RenderDoc
-renderdoc ./obscura_rt
-```
-
-### CPU Profile
-
-```bash
-# With perf
-perf record -g ./obscura_rt
-perf report
-```
-
----
-
-## CI/CD Setup (Optional)
-
-### GitHub Actions
-
-```yaml
-name: Build ObscuraRT
-on: [push]
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v2
-      - name: Install deps
-        run: sudo apt-get install -y vulkan-tools libvulkan-dev vulkan-headers glslc libglfw3-dev libopencv-dev
-      - name: Build
-        run: mkdir build && cd build && cmake .. && make -j$(nproc)
-```
-
----
+- **`glfwInit failed`**: there is no display. Use `--headless`.
+- **`no suitable Vulkan device`**: run `vulkaninfo --summary`, then try `--device N` (see `--list-devices`).
+- **The camera opens at a smaller size than requested**: it probably offers that size only as MJPEG. `obscura_rt --list-formats /dev/video0` shows the YUYV sizes.
+- **`--validation` prints "not installed"**: install `vulkan-validationlayers`.

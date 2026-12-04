@@ -1,78 +1,71 @@
 cmake_minimum_required(VERSION 3.20)
-project(ObscuraRT)
+project(ObscuraRT VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
-# Verbose output for debugging
-set(CMAKE_VERBOSE_MAKEFILE ON)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "ObscuraRT targets Linux only (V4L2 capture).")
+endif()
 
-# Find Vulkan (required)
-find_package(Vulkan REQUIRED)
-message(STATUS "Vulkan found at: ${Vulkan_LIBRARIES}")
+option(OBSCURA_BUILD_TESTS "Build the GPU self-test" ON)
 
-# Find OpenCV for frame input (optional but needed for V4L2/FFmpeg)
-find_package(OpenCV REQUIRED COMPONENTS core videoio)
-message(STATUS "OpenCV found: ${OpenCV_INCLUDE_DIRS}")
+find_package(Vulkan REQUIRED COMPONENTS glslc)
+find_package(glfw3 3.3 REQUIRED)
 
-# Find GLFW for display window
-find_package(glfw3 REQUIRED)
-
-# Shader compilation target
-add_custom_target(shaders ALL)
-
-# Function to compile GLSL shaders to SPIR-V
-function(compile_shader shader_file)
-  get_filename_component(shader_name ${shader_file} NAME)
-  set(spv_file "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader_name}.spv")
-  
+# ---- shaders: GLSL -> SPIR-V, embedded into the binary as uint32 arrays
+set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp)
+set(SHADER_INCS)
+foreach(src ${SHADERS})
+  get_filename_component(name ${src} NAME)
+  set(out "${SHADER_OUT_DIR}/${name}.spv.inc")
   add_custom_command(
-    OUTPUT ${spv_file}
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"
-    COMMAND Vulkan::glslc -o ${spv_file} ${CMAKE_CURRENT_SOURCE_DIR}/${shader_file}
-    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${shader_file}
-    VERBATIM
-  )
-  
-  add_custom_target(shader_${shader_name} ALL DEPENDS ${spv_file})
-  add_dependencies(shaders shader_${shader_name})
-endfunction()
+    OUTPUT ${out}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${SHADER_OUT_DIR}
+    COMMAND Vulkan::glslc --target-env=vulkan1.2 -O -Werror -mfmt=num
+            -o ${out} ${CMAKE_CURRENT_SOURCE_DIR}/${src}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${src}
+    COMMENT "glslc ${name}"
+    VERBATIM)
+  list(APPEND SHADER_INCS ${out})
+endforeach()
+add_custom_target(obscura_shaders DEPENDS ${SHADER_INCS})
 
-# Compile compute shader
-compile_shader(shaders/pixelation.comp)
-compile_shader(shaders/display.vert)
-compile_shader(shaders/display.frag)
+# ---- version string
+find_package(Git QUIET)
+set(OBSCURA_GIT_REV "unknown")
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(COMMAND ${GIT_EXECUTABLE} describe --always --dirty
+                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                  OUTPUT_VARIABLE OBSCURA_GIT_REV OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+endif()
 
-# Main executable
-add_executable(obscura_rt
-  src/main.cpp
+# ---- core library (everything except main and the window)
+add_library(obscura_core STATIC
   src/vulkan_context.cpp
-  src/frame_grabber.cpp
-  src/compute_pipeline.cpp
-  src/display_pipeline.cpp
-)
+  src/frame_pipeline.cpp
+  src/frame_source.cpp
+  src/detector.cpp
+  src/reference.cpp)
+add_dependencies(obscura_core obscura_shaders)
+target_include_directories(obscura_core PUBLIC include PRIVATE ${SHADER_OUT_DIR})
+target_link_libraries(obscura_core PUBLIC Vulkan::Vulkan)
+target_compile_options(obscura_core PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
-# Include directories
-target_include_directories(obscura_rt PRIVATE
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
-  ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glm
-  ${OpenCV_INCLUDE_DIRS}
-)
+add_executable(obscura_rt src/main.cpp src/presenter.cpp)
+target_link_libraries(obscura_rt PRIVATE obscura_core glfw)
+target_compile_definitions(obscura_rt PRIVATE
+  OBSCURA_VERSION="${PROJECT_VERSION}-dev" OBSCURA_GIT_REV="${OBSCURA_GIT_REV}")
+target_compile_options(obscura_rt PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
-# Link libraries
-target_link_libraries(obscura_rt PRIVATE
-  Vulkan::Vulkan
-  ${OpenCV_LIBRARIES}
-  glfw
-)
-
-# Add dependencies
-add_dependencies(obscura_rt shaders)
-
-# Copy shader SPIR-V files to binary directory at runtime
-add_custom_command(TARGET obscura_rt POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E copy_directory
-  ${CMAKE_CURRENT_BINARY_DIR}/shaders
-  $<TARGET_FILE_DIR:obscura_rt>/shaders
-)
+if(OBSCURA_BUILD_TESTS)
+  enable_testing()
+  add_executable(obscura_selftest tests/selftest.cpp)
+  target_link_libraries(obscura_selftest PRIVATE obscura_core)
+  add_test(NAME gpu_selftest COMMAND obscura_selftest)
+endif()

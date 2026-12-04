@@ -1,0 +1,20 @@
+ObscuraRT 0.2.0-dev (7c90f2e-dirty)
+  device   : AMD Radeon 760M Graphics (RADV PHOENIX) (integrated, driver 25.2.8, Vulkan 1.4.318)
+  input    : test pattern 1920x1080 (3 moving subjects)
+  detector : full-frame
+  anonymize: pixelate, block 16
+  output   : headless
+  GPU timestamps: yes (10.0190 ns/tick)
+
+frames: 1100 total, 1000 measured (warm-up 100)
+  [ms]                                   mean      p50      p95      p99
+  gpu upload                            0.109    0.107    0.123    0.130   (n=1000)
+  gpu yuyv->rgba                        0.201    0.196    0.234    0.251   (n=1000)
+  gpu anonymize (incl. image copy)      1.603    1.497    2.301    2.538   (n=1000)
+  gpu output (blit/readback)            0.032    0.033    0.039    0.045   (n=1000)
+  gpu total                             1.947    1.845    2.629    2.884   (n=1000)
+  cpu staging memcpy                    0.140    0.103    0.359    0.513   (n=1000)
+  cpu record + submit                   0.031    0.025    0.061    0.091   (n=1000)
+  capture -> submit                     0.175    0.134    0.411    0.558   (n=1000)
+  fps (submitted frames / wall time): 419.2
+wrote /home/wlayerx/Development/cv/obscurart/bench/results/radeon-760m-igpu/1920x1080-pixelate-full.csv
