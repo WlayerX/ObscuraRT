@@ -12,6 +12,7 @@
 - **`--output SPEC`** sends every anonymized frame on: `file:PATH` (raw YUYV), `file:-` (stdout, e.g. into ffmpeg; logs then go to stderr) or `v4l2:/dev/videoN` (a v4l2loopback virtual camera). A new compute pass (`shaders/rgba_to_yuyv.comp`) encodes the **anonymized** image to YUYV on the GPU; the raw image is never encoded. The frame is handed over as soon as its GPU work finishes (new `sink_ms` column). A reader that closes the pipe ends the run cleanly. The v4l2loopback path has not been tried on a device yet.
 
 ### Cameras
+- **More cameras:** NV12 and YU12 (I420) input (`--pixfmt nv12|yu12`, or picked automatically when the camera offers neither YUYV nor MJPEG at the size), and YUYV with padded rows (`bytesperline > width × 2`, which was refused). These are repacked to compact YUYV on the CPU (timed in `decode_ms`); plain YUYV stays zero-copy. Converters unit-tested; not yet tried on such a camera.
 - **Reconnect** (`--reconnect S`, default 10 s): when a camera stops delivering frames, it is reopened with backoff; the frame size must stay the same. Nothing is shown or sent while it is gone.
 - **Capture thread** (`--capture-thread auto|on|off`, auto = cameras): capture and MJPEG decode overlap detection and GPU work. A slow pipeline drops the oldest queued camera frame. Files and the test pattern stay on the main thread by default, so benchmarks are unchanged.
 

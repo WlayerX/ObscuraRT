@@ -18,6 +18,7 @@
 | `include/ncnn_device.h`, `src/ncnn_device.cpp` | the only file that includes ncnn (its `simplevk` types clash with `<vulkan/vulkan.h>`): opens ncnn's GPU, takes one compute queue, hands back opaque handles that `VulkanContext(ExternalDevice)` wraps without owning |
 | `src/yunet_detector.cpp` | `--detector yunet`: YuNet on ncnn. YUYV → letterboxed 640×640 BGR on the CPU (`yunetPreprocess`, bilinear), one ncnn command buffer for all outputs, then `yunetDecode`. Per-call timings go to `det_*_ms`. Includes ncnn, so no Vulkan headers |
 | `include/yunet_decode.h`, `src/yunet_decode.cpp` | YuNet input preprocessing (letterbox, bilinear or nearest) and anchor decode + greedy NMS + mapping to frame pixels, without ncnn, so it is unit-tested in every build |
+| `include/pixel_convert.h`, `src/pixel_convert.cpp` | NV12, YU12 and padded YUYV camera frames → compact YUYV (CPU) |
 | `include/mjpeg.h`, `src/mjpeg.cpp` | `MjpegDecoder`: libjpeg-turbo decode to planes, packed to YUYV (4:4:4 / 4:2:2 / 4:2:0 / 4:4:0 / 4:1:1 / grey); a stub when built without libturbojpeg |
 | `include/detector.h`, `src/detector.cpp` | `Detector` interface (+ `validate()` at start) + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `detectOrHideAll` (a detector error hides the whole frame); `padAndClip` |
 | `include/presenter.h`, `src/presenter.cpp` | GLFW window, swapchain, `vkCmdBlitImage` to the swapchain (letterboxed, optional side by side), keys |

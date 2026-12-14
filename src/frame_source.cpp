@@ -164,12 +164,22 @@ V4l2Source::V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32
 
     if (want == PixFmt::Mjpeg && !mjpegSupported())
         throw std::runtime_error("MJPEG requested but this build has no libturbojpeg (install libturbojpeg0-dev)");
-    if (want == PixFmt::Auto)
-        want = (!offersSize(fd_, V4L2_PIX_FMT_YUYV, w, h) && mjpegSupported() && offersSize(fd_, V4L2_PIX_FMT_MJPEG, w, h))
-                   ? PixFmt::Mjpeg
-                   : PixFmt::Yuyv;
+    // Auto: YUYV (zero copy), else MJPEG, else the 4:2:0 formats (repacked on the CPU).
+    if (want == PixFmt::Auto) {
+        want = PixFmt::Yuyv;
+        if (!offersSize(fd_, V4L2_PIX_FMT_YUYV, w, h)) {
+            if (mjpegSupported() && offersSize(fd_, V4L2_PIX_FMT_MJPEG, w, h)) want = PixFmt::Mjpeg;
+            else if (offersSize(fd_, V4L2_PIX_FMT_NV12, w, h)) want = PixFmt::Nv12;
+            else if (offersSize(fd_, V4L2_PIX_FMT_YUV420, w, h)) want = PixFmt::Yu12;
+        }
+    }
     mjpeg_ = want == PixFmt::Mjpeg;
-    const uint32_t pixfmt = mjpeg_ ? V4L2_PIX_FMT_MJPEG : V4L2_PIX_FMT_YUYV;
+    layout_ = want == PixFmt::Nv12 ? RawLayout::Nv12 : want == PixFmt::Yu12 ? RawLayout::Yu12 : RawLayout::Yuyv;
+    const uint32_t pixfmt = mjpeg_                       ? V4L2_PIX_FMT_MJPEG
+                            : layout_ == RawLayout::Nv12 ? V4L2_PIX_FMT_NV12
+                            : layout_ == RawLayout::Yu12 ? V4L2_PIX_FMT_YUV420
+                                                         : V4L2_PIX_FMT_YUYV;
+    const char* fmt_name = mjpeg_ ? "MJPEG" : layout_ == RawLayout::Nv12 ? "NV12" : layout_ == RawLayout::Yu12 ? "YU12" : "YUYV";
 
     v4l2_format fmt{};
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -178,14 +188,21 @@ V4l2Source::V4l2Source(const std::string& device, uint32_t w, uint32_t h, uint32
     fmt.fmt.pix.pixelformat = pixfmt;
     fmt.fmt.pix.field = V4L2_FIELD_NONE;
     if (xioctl(fd_, VIDIOC_S_FMT, &fmt) < 0) throw std::runtime_error(device + ": VIDIOC_S_FMT failed");
-    if (fmt.fmt.pix.pixelformat != pixfmt)
-        throw std::runtime_error(device + std::string(" cannot deliver ") + (mjpeg_ ? "MJPEG" : "YUYV"));
-    if (!mjpeg_ && fmt.fmt.pix.bytesperline != fmt.fmt.pix.width * 2)
-        throw std::runtime_error(device + ": padded rows (bytesperline != width*2) are not supported yet");
+    if (fmt.fmt.pix.pixelformat != pixfmt) throw std::runtime_error(device + " cannot deliver " + fmt_name);
     if (fmt.fmt.pix.width & 1u) throw std::runtime_error(device + ": odd frame width is not supported");
+    if (layout_ != RawLayout::Yuyv && (fmt.fmt.pix.height & 1u))
+        throw std::runtime_error(device + ": odd frame height is not supported for 4:2:0 formats");
     width_ = fmt.fmt.pix.width;
     height_ = fmt.fmt.pix.height;
-    if (mjpeg_) decoded_.resize(size_t(width_) * height_ * 2);
+    if (!mjpeg_) {
+        const uint32_t min_stride = layout_ == RawLayout::Yuyv ? width_ * 2 : width_;
+        stride_ = fmt.fmt.pix.bytesperline ? fmt.fmt.pix.bytesperline : min_stride;
+        if (stride_ < min_stride) throw std::runtime_error(device + ": bytesperline smaller than a row");
+        need_ = rawFrameBytes(layout_, width_, height_, stride_);
+        // YUYV without row padding goes to the GPU straight from the camera buffer.
+        convert_ = layout_ != RawLayout::Yuyv || stride_ != min_stride;
+    }
+    if (mjpeg_ || convert_) decoded_.resize(size_t(width_) * height_ * 2);
     if (width_ != w || height_ != h)
         std::cerr << "[input] camera chose " << width_ << "x" << height_ << " instead of " << w << "x" << h << "\n";
 
@@ -238,7 +255,11 @@ V4l2Source::~V4l2Source() {
 std::string V4l2Source::describe() const {
     std::ostringstream s;
     s << "V4L2 " << device_ << " (" << card_ << ") " << width_ << "x" << height_
-      << (mjpeg_ ? " MJPEG (decoded on CPU, libjpeg-turbo)" : " YUYV");
+      << (mjpeg_                       ? " MJPEG (decoded on CPU, libjpeg-turbo)"
+          : layout_ == RawLayout::Nv12 ? " NV12 (repacked to YUYV on CPU)"
+          : layout_ == RawLayout::Yu12 ? " YU12 (repacked to YUYV on CPU)"
+          : convert_                   ? " YUYV (padded rows, repacked on CPU)"
+                                       : " YUYV");
     if (fps_den_) s << " @ " << double(fps_num_) / fps_den_ << " fps";
     s << ", " << buffers_.size() << " mmap buffers, timestamp " << ts_source_;
     return s.str();
@@ -262,7 +283,7 @@ bool V4l2Source::next(FrameRef& out) {
             std::cerr << "[input] VIDIOC_DQBUF: " << std::strerror(errno) << "\n";
             return false;
         }
-        const size_t need = mjpeg_ ? 2 : size_t(width_) * height_ * 2;
+        const size_t need = mjpeg_ ? 2 : need_;
         if (b.flags & V4L2_BUF_FLAG_ERROR || b.bytesused < need) {
             xioctl(fd_, VIDIOC_QBUF, &b);  // drop corrupted/short frame
             continue;
@@ -284,6 +305,12 @@ bool V4l2Source::next(FrameRef& out) {
                 if (corrupt_++ < 3) std::cerr << "[input] dropped MJPEG frame: " << decoder_.error() << "\n";
                 continue;
             }
+        } else if (convert_) {
+            const uint64_t t0 = monotonicNs();
+            rawToYuyv(layout_, static_cast<const uint8_t*>(buffers_[b.index].ptr), width_, height_, stride_,
+                      decoded_.data());
+            decode_ms = double(monotonicNs() - t0) * 1e-6;
+            xioctl(fd_, VIDIOC_QBUF, &b);
         } else {
             dequeued_ = int(b.index);
         }
@@ -294,7 +321,7 @@ bool V4l2Source::next(FrameRef& out) {
                                                                   : "end of frame (driver)";
         }
         out.capture_ns = capture_ns;
-        out.data = mjpeg_ ? decoded_.data() : static_cast<const uint8_t*>(buffers_[b.index].ptr);
+        out.data = (mjpeg_ || convert_) ? decoded_.data() : static_cast<const uint8_t*>(buffers_[b.index].ptr);
         out.size = size_t(width_) * height_ * 2;
         out.decode_ms = decode_ms;
         out.index = index_++;
@@ -321,7 +348,8 @@ void V4l2Source::listFormats(const std::string& device) {
         const uint32_t f = fd_desc.pixelformat;
         std::printf("%c%c%c%c  %s%s\n", f & 0xff, (f >> 8) & 0xff, (f >> 16) & 0xff, (f >> 24) & 0xff,
                     reinterpret_cast<const char*>(fd_desc.description),
-                    f == V4L2_PIX_FMT_YUYV    ? "  (supported)"
+                    f == V4L2_PIX_FMT_YUYV                                   ? "  (supported)"
+                    : f == V4L2_PIX_FMT_NV12 || f == V4L2_PIX_FMT_YUV420 ? "  (supported, repacked on the CPU)"
                     : f == V4L2_PIX_FMT_MJPEG ? (mjpegSupported() ? "  (supported, decoded on the CPU)"
                                                                   : "  (needs a build with libturbojpeg)")
                                               : "");

@@ -39,6 +39,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Replay pacing (`--fps` for file/test input)
 - [x] Unattended operation: `--config FILE`, JSON Lines `--event-log` (start/stop with settings, periodic status, detector errors, camera lost/reconnected; no pixels, no box positions), hardened systemd unit and example config in `packaging/`
 - [ ] Run the systemd unit for a few days on a real camera + v4l2loopback
+- [x] NV12 / YU12 and padded-row YUYV camera input (CPU repack); to be tried on a Pi camera / capture card
 - [x] `cmake --install` rules and a .deb (CPack) with the unit and a conffile
 - [x] `--hold` boxes widen by the last measured speed and grow (`--hold-grow`), so a face that moves while the detector misses it stays covered
 - [x] Combined detectors (`yunet+static:…`): faces plus fixed privacy zones

@@ -105,7 +105,7 @@ void usage() {
         "  --input SPEC        test | file:PATH (raw YUYV) | v4l2:/dev/videoN     [test]\n"
         "  --res WxH           capture / frame size (width must be even)          [1280x720]\n"
         "  --fps N             camera: ask for N fps; file/test: replay at N fps\n"
-        "  --pixfmt F          camera format: auto | yuyv | mjpeg                  [auto]\n"
+        "  --pixfmt F          camera format: auto | yuyv | mjpeg | nv12 | yu12    [auto]\n"
         "                      auto: YUYV if the camera offers the size, else MJPEG\n"
         "  --no-loop           stop at the end of a file instead of looping\n"
         "  --reconnect S       camera: when frames stop, reopen it for up to S s (0 = stop)  [10]\n"
@@ -242,7 +242,9 @@ std::optional<Options> parse(int argc, char** argv) {
             if (f == "auto") o.pixfmt = PixFmt::Auto;
             else if (f == "yuyv") o.pixfmt = PixFmt::Yuyv;
             else if (f == "mjpeg") o.pixfmt = PixFmt::Mjpeg;
-            else throw std::runtime_error("bad --pixfmt (auto | yuyv | mjpeg)");
+            else if (f == "nv12") o.pixfmt = PixFmt::Nv12;
+            else if (f == "yu12" || f == "i420") o.pixfmt = PixFmt::Yu12;
+            else throw std::runtime_error("bad --pixfmt (auto | yuyv | mjpeg | nv12 | yu12)");
         }
         else if (a == "--record") o.record = val();
         else if (a == "--detector") o.detector = val();

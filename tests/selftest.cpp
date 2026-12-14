@@ -9,6 +9,7 @@
 #include "frame_source.h"
 #include "mjpeg.h"
 #include "ncnn_device.h"
+#include "pixel_convert.h"
 #include "reference.h"
 #include "stats.h"
 #include "vulkan_context.h"
@@ -737,6 +738,48 @@ int main(int argc, char** argv) {
                     ok &= b.x0 >= 0 && b.y0 >= 0 && b.x1 <= 320 && b.y1 <= 180 && (b.x0 % 2) == 0 && (b.x1 % 2) == 0;
             }
             check("test pattern subjects stay inside the frame on pixel-pair bounds", ok);
+        }
+
+        // Camera layouts -> YUYV: padded YUYV rows, NV12 and YU12 (I420) with padding.
+        {
+            const uint32_t w = 6, h = 4, stride = 16;  // padded: 16 >= 12 (YUYV) and >= 6 (Y plane)
+            std::mt19937 prng(44);
+            std::vector<uint8_t> want(size_t(w) * h * 2);
+            for (auto& v : want) v = uint8_t(prng() % 200 + 20);
+            // Build each layout from `want`, using the chroma of even rows for 4:2:0.
+            std::vector<uint8_t> yuyv_p(rawFrameBytes(RawLayout::Yuyv, w, h, stride), 0xEE);
+            std::vector<uint8_t> nv12(rawFrameBytes(RawLayout::Nv12, w, h, stride), 0xEE);
+            std::vector<uint8_t> yu12(rawFrameBytes(RawLayout::Yu12, w, h, stride), 0xEE);
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
+                    const uint8_t* px = &want[(size_t(y) * w + (x & ~1u)) * 2];
+                    yuyv_p[size_t(y) * stride + x * 2] = want[(size_t(y) * w + x) * 2];
+                    yuyv_p[size_t(y) * stride + x * 2 + 1] = want[(size_t(y) * w + x) * 2 + 1];
+                    nv12[size_t(y) * stride + x] = yu12[size_t(y) * stride + x] = (x & 1) ? px[2] : px[0];
+                    if ((y & 1) == 0 && (x & 1) == 0) {
+                        const size_t c = x / 2, r = y / 2;
+                        nv12[size_t(stride) * h + r * stride + 2 * c] = px[1];
+                        nv12[size_t(stride) * h + r * stride + 2 * c + 1] = px[3];
+                        yu12[size_t(stride) * h + r * (stride / 2) + c] = px[1];
+                        yu12[size_t(stride) * h + size_t(stride / 2) * (h / 2) + r * (stride / 2) + c] = px[3];
+                    }
+                }
+            std::vector<uint8_t> out(want.size());
+            rawToYuyv(RawLayout::Yuyv, yuyv_p.data(), w, h, stride, out.data());
+            bool ok = out == want;
+            for (RawLayout l : {RawLayout::Nv12, RawLayout::Yu12}) {
+                rawToYuyv(l, l == RawLayout::Nv12 ? nv12.data() : yu12.data(), w, h, stride, out.data());
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t i = 0; i < w * 2; ++i) {
+                        const bool is_chroma = i & 1;
+                        const uint8_t expect = is_chroma ? want[(size_t(y & ~1u) * w) * 2 + i] : want[size_t(y) * w * 2 + i];
+                        ok &= out[size_t(y) * w * 2 + i] == expect;
+                    }
+            }
+            ok &= rawFrameBytes(RawLayout::Nv12, 640, 480, 640) == 640 * 480 * 3 / 2 &&
+                  rawFrameBytes(RawLayout::Yu12, 640, 480, 640) == 640 * 480 * 3 / 2 &&
+                  rawFrameBytes(RawLayout::Yuyv, 640, 480, 1280) == 640 * 480 * 2;
+            check("camera layouts: padded YUYV, NV12, YU12 -> YUYV", ok);
         }
 
         // Hold on moving subjects with a detector that only reports every 4th frame:

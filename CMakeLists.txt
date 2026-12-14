@@ -90,6 +90,7 @@ add_library(obscura_core STATIC
   src/ncnn_device.cpp
   src/frame_sink.cpp
   src/event_log.cpp
+  src/pixel_convert.cpp
   src/yunet_decode.cpp
   src/eval.cpp
   src/yunet_detector.cpp)

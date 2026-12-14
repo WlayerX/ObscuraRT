@@ -6,6 +6,7 @@
 
 #include "detector.h"
 #include "mjpeg.h"
+#include "pixel_convert.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -83,7 +84,7 @@ private:
 
 /// Camera pixel format: auto picks YUYV when the camera offers the requested size
 /// as YUYV, otherwise MJPEG if it offers the size as MJPEG (and the build has libturbojpeg).
-enum class PixFmt { Auto, Yuyv, Mjpeg };
+enum class PixFmt { Auto, Yuyv, Mjpeg, Nv12, Yu12 };
 
 /// V4L2 capture with memory-mapped streaming buffers. YUYV frames are handed out in
 /// place; MJPEG frames are decoded on the CPU (libjpeg-turbo) into a YUYV buffer.
@@ -110,8 +111,12 @@ private:
     uint32_t fps_num_ = 0, fps_den_ = 0;
     std::string ts_source_ = "not known until the first frame";  // start or end of exposure, as reported by the driver
     bool mjpeg_ = false;
+    bool convert_ = false;          // raw frames are repacked (NV12 / YU12, or padded YUYV rows)
+    RawLayout layout_ = RawLayout::Yuyv;
+    uint32_t stride_ = 0;           // bytesperline of the (first) plane
+    size_t need_ = 0;               // bytes a raw frame must hold
     MjpegDecoder decoder_;
-    std::vector<uint8_t> decoded_;  // YUYV frame decoded from MJPEG
+    std::vector<uint8_t> decoded_;  // compact YUYV frame decoded from MJPEG or repacked
     uint64_t corrupt_ = 0;          // MJPEG frames dropped because they did not decode
     uint64_t index_ = 0;
 };
