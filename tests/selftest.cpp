@@ -227,6 +227,61 @@ void testYunetDecode() {
     check("yunet decode rejects a wrongly sized output", threw);
 }
 
+/// YuNet input: letterbox geometry, 1:1 sampling, anti-aliasing of the bilinear downscale.
+void testYunetPreprocess() {
+    const int in = 64;
+    std::vector<float> B(size_t(in) * in), G(B.size()), R(B.size()), B2(B.size()), G2(B.size()), R2(B.size());
+    auto frame = [](uint32_t w, uint32_t h, auto yAt) {
+        std::vector<uint8_t> f(size_t(w) * h * 2);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                f[(size_t(y) * w + x) * 2] = yAt(x, y);
+                f[(size_t(y) * w + x) * 2 + 1] = 128;  // grey: U and V neutral
+            }
+        return f;
+    };
+    // 128x72 -> 64x36 in a 64x64 input: rows 36.. stay 0. 1-px stripes (Y 16 / 235):
+    // nearest picks one phase (aliasing: all black or all white), bilinear averages them.
+    auto stripes = frame(128, 72, [](uint32_t x, uint32_t) { return uint8_t(x & 1 ? 235 : 16); });
+    const float sc = yunetPreprocess(stripes.data(), 128, 72, in, YunetResize::Linear, B.data(), G.data(), R.data());
+    yunetPreprocess(stripes.data(), 128, 72, in, YunetResize::Nearest, B2.data(), G2.data(), R2.data());
+    float lin_min = 1e9f, lin_max = -1e9f, near_min = 1e9f, near_max = -1e9f, below = 0;
+    for (int y = 0; y < in; ++y)
+        for (int x = 0; x < in; ++x) {
+            const size_t i = size_t(y) * in + x;
+            if (y >= 36) {
+                below = std::max({below, B[i], G[i], R[i]});
+                continue;
+            }
+            lin_min = std::min(lin_min, G[i]);
+            lin_max = std::max(lin_max, G[i]);
+            near_min = std::min(near_min, G2[i]);
+            near_max = std::max(near_max, G2[i]);
+        }
+    bool ok = std::abs(sc - 0.5f) < 1e-6f && below == 0.f && lin_max - lin_min < 1.f &&
+              std::abs(lin_min - 127.5f) < 2.f && (near_max < 5.f || near_min > 250.f);
+    // 64x64 -> 64x64: both modes sample every pixel exactly once and agree.
+    auto ramp = frame(64, 64, [](uint32_t x, uint32_t y) { return uint8_t(16 + (x * 3 + y) % 220); });
+    yunetPreprocess(ramp.data(), 64, 64, in, YunetResize::Linear, B.data(), G.data(), R.data());
+    yunetPreprocess(ramp.data(), 64, 64, in, YunetResize::Nearest, B2.data(), G2.data(), R2.data());
+    float maxd = 0;
+    for (size_t i = 0; i < B.size(); ++i) maxd = std::max({maxd, std::abs(B[i] - B2[i]), std::abs(R[i] - R2[i])});
+    ok = ok && maxd < 1e-3f;
+    // 32x16 -> 64x32 (upscale): a horizontal luma ramp stays monotonic, edges clamped.
+    auto hramp = frame(32, 16, [](uint32_t x, uint32_t) { return uint8_t(20 + x * 6); });
+    yunetPreprocess(hramp.data(), 32, 16, in, YunetResize::Linear, B.data(), G.data(), R.data());
+    for (int x = 1; x < in; ++x) ok = ok && G[size_t(5) * in + x] >= G[size_t(5) * in + x - 1] - 1e-4f;
+    bool threw = false;
+    try {
+        yunetPreprocess(hramp.data(), 31, 16, in, YunetResize::Linear, B.data(), G.data(), R.data());
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    check("yunet preprocess: letterbox, 1:1 exact, bilinear anti-aliases a 2:1 downscale", ok && threw,
+          "linear " + std::to_string(lin_min) + ".." + std::to_string(lin_max) + ", nearest " +
+              std::to_string(near_min) + ".." + std::to_string(near_max) + ", 1:1 diff " + std::to_string(maxd));
+}
+
 /// Outline-only debug view: border pixels turn green, everything else is untouched.
 void testOutline(const VulkanContext& ctx, const char* name, const AnonParams& p) {
     const uint32_t w = 120, h = 80;
@@ -330,6 +385,8 @@ int main(int argc, char** argv) {
         }
 
         testYunetDecode();
+
+        testYunetPreprocess();
 
         // Direct upload (unified memory): same results without the staging copy.
         // Blur: block averages interpolated, GPU vs CPU reference, and the privacy property

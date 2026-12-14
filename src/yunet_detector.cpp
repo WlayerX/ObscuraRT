@@ -35,12 +35,11 @@ double msSince(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-inline float clamp255(float v) { return v < 0.f ? 0.f : (v > 255.f ? 255.f : v); }
 
 class YunetDetector : public Detector {
 public:
-    YunetDetector(const std::string& model_dir, int gpu, bool fp16, float score, float nms)
-        : gpu_(gpu), fp16_(fp16), score_(score), nms_(nms) {
+    YunetDetector(const std::string& model_dir, int gpu, bool fp16, float score, float nms, YunetResize resize)
+        : gpu_(gpu), fp16_(fp16), score_(score), nms_(nms), resize_(resize) {
         net_.opt.use_vulkan_compute = gpu_ >= 0;
         net_.opt.use_fp16_packed = net_.opt.use_fp16_storage = net_.opt.use_fp16_arithmetic = fp16_;
         if (gpu_ >= 0) {
@@ -70,7 +69,7 @@ public:
     std::string name() const override {
         std::ostringstream s;
         s << "yunet face (ncnn " << (gpu_ >= 0 ? "Vulkan, " + device_name_ : std::string("CPU")) << ", "
-          << (fp16_ ? "fp16" : "fp32") << ", score >= " << score_ << ", 640x640 letterbox)";
+          << (fp16_ ? "fp16" : "fp32") << ", score >= " << score_ << ", 640x640 letterbox, " << (resize_ == YunetResize::Linear ? "bilinear" : "nearest") << ")";
         return s.str();
     }
 
@@ -93,34 +92,10 @@ public:
     }
 
 private:
-    // YUYV (BT.601 limited range, as in the GPU shader) -> BGR planes, letterboxed into the
-    // top-left of 640x640, rest black. Nearest-neighbour sampling: only the 640-wide output is
-    // computed, never a full-resolution BGR frame.
+    // YUYV -> letterboxed 640x640 BGR planes (yunetPreprocess, unit-tested without ncnn).
     void preprocess(const FrameInfo& f) {
-        scale_ = std::min(float(kIn) / float(f.width), float(kIn) / float(f.height));
-        const int nw = std::min(kIn, int(std::lround(f.width * scale_)));
-        const int nh = std::min(kIn, int(std::lround(f.height * scale_)));
-        float* B = in_.channel(0);
-        float* G = in_.channel(1);
-        float* R = in_.channel(2);
-        in_.fill(0.f);
-        const float inv = 1.f / scale_;
-        for (int y = 0; y < nh; ++y) {
-            const uint32_t sy = std::min(f.height - 1, uint32_t((float(y) + 0.5f) * inv));
-            const uint8_t* row = f.yuyv + size_t(sy) * f.width * 2;
-            float* b = B + size_t(y) * kIn;
-            float* g = G + size_t(y) * kIn;
-            float* r = R + size_t(y) * kIn;
-            for (int x = 0; x < nw; ++x) {
-                const uint32_t sx = std::min(f.width - 1, uint32_t((float(x) + 0.5f) * inv));
-                const uint8_t* px = row + (sx & ~1u) * 2;  // Y0 U Y1 V
-                const float Y = 1.164f * (float(px[(sx & 1u) ? 2 : 0]) - 16.f);
-                const float U = float(px[1]) - 128.f, V = float(px[3]) - 128.f;
-                r[x] = clamp255(Y + 1.596f * V);
-                g[x] = clamp255(Y - 0.392f * U - 0.813f * V);
-                b[x] = clamp255(Y + 2.017f * U);
-            }
-        }
+        scale_ = yunetPreprocess(f.yuyv, f.width, f.height, kIn, resize_, in_.channel(0), in_.channel(1),
+                                 in_.channel(2));
     }
 
     void infer() {
@@ -189,6 +164,7 @@ private:
     int gpu_;
     bool fp16_;
     float score_, nms_;
+    YunetResize resize_;
     float scale_ = 1.f;
     ncnn::Mat in_;
     std::vector<ncnn::Mat> outs_;
@@ -202,6 +178,20 @@ std::unique_ptr<Detector> makeYunetDetector(const std::string& options) {
     int gpu = -2;  // -2: ncnn's default GPU; -1: CPU
     bool fp16 = true;
     float score = 0.6f, nms = 0.3f;
+    YunetResize resize = YunetResize::Linear;
+    auto number = [](const std::string& k, const std::string& v, double lo, double hi) {
+        double d = 0;
+        size_t used = 0;
+        try {
+            d = std::stod(v, &used);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used == 0 || used != v.size() || !(d >= lo && d <= hi))
+            throw std::runtime_error("yunet: " + k + "=" + v + " is not a number in [" + std::to_string(lo) + ", " +
+                                     std::to_string(hi) + "]");
+        return d;
+    };
     std::stringstream all(options);
     std::string kv;
     while (std::getline(all, kv, ',')) {
@@ -209,14 +199,17 @@ std::unique_ptr<Detector> makeYunetDetector(const std::string& options) {
         const size_t eq = kv.find('=');
         const std::string k = kv.substr(0, eq), v = eq == std::string::npos ? "" : kv.substr(eq + 1);
         if (k == "model") model = v;
-        else if (k == "gpu") gpu = v == "cpu" ? -1 : std::stoi(v);
+        else if (k == "gpu") gpu = v == "cpu" ? -1 : int(number(k, v, 0, 64));
         else if (k == "fp16") fp16 = v != "0";
-        else if (k == "score") score = std::stof(v);
-        else if (k == "nms") nms = std::stof(v);
-        else throw std::runtime_error("yunet: unknown option '" + k + "' (model=, gpu=N|cpu, fp16=0|1, score=, nms=)");
+        else if (k == "score") score = float(number(k, v, 0.0, 1.0));
+        else if (k == "nms") nms = float(number(k, v, 0.0, 1.0));
+        else if (k == "resize" && (v == "linear" || v == "nearest"))
+            resize = v == "linear" ? YunetResize::Linear : YunetResize::Nearest;
+        else throw std::runtime_error("yunet: unknown option '" + kv +
+                                      "' (model=, gpu=N|cpu, fp16=0|1, score=, nms=, resize=linear|nearest)");
     }
     if (gpu == -2) gpu = ncnn::create_gpu_instance() == 0 && ncnn::get_gpu_count() > 0 ? ncnn::get_default_gpu_index() : -1;
-    return std::make_unique<YunetDetector>(model, gpu, fp16, score, nms);
+    return std::make_unique<YunetDetector>(model, gpu, fp16, score, nms, resize);
 }
 
 #else

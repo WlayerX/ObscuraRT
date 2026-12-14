@@ -25,6 +25,10 @@
 - **Combined detectors** (`--detector yunet+static:x,y,w,h`): the union of what each part hides, e.g. faces plus fixed privacy zones; every part is validated at start, `none` cannot be combined, and a failing part hides the whole frame. Works in `obscura_eval` too.
 - **`--mode blur`**: block averages on the image-aligned grid, bilinearly interpolated inside the boxes (two passes: `anonymize.comp` stores the averages of the blocks in and around the boxes, `anonymize_blur.comp` interpolates). It keeps exactly the information pixelation with the same block keeps (a self-test reorders pixels inside every block and checks the output does not change); blocks below 4 px are raised to 4, and below 8 px still need `--unsafe-debug`. The M key cycles pixelate → fill → blur.
 
+### Detection
+- **YuNet input is resized bilinearly** (OpenCV `INTER_LINEAR` pixel-centre convention) instead of nearest-neighbour: a 1280×720 → 640×360 downscale now averages 2×2 pixels instead of dropping three of four, so fine detail no longer aliases into the model input. +0.6 ms on the CPU (1.4 → 2.0 ms). `yunet:resize=nearest` keeps the old sampling; the live numbers in the README were measured with it. Not yet compared on labelled faces (`obscura_eval`). The preprocessing moved to `yunetPreprocess()` and is unit-tested without ncnn.
+- `yunet:` options are checked: `score` and `nms` must be numbers in [0, 1] (before, `score=abc` failed with a bare `stof`), unknown options are named in the error.
+
 ### Fixes
 - **One corrupt MJPEG frame stopped the camera.** With libjpeg-turbo 2.1, a TurboJPEG handle that hit a corrupt stream stayed broken, so every following, valid frame was dropped too until the camera was reopened (after 3 s without frames, or never with `--reconnect 0`). The decoder handle is now replaced after any error or warning. A self-test feeds 400 damaged frames (bit flips, truncation, garbage, damaged headers) and checks that a good frame decodes after each one; it runs under ASan in CI.
 - Random detector specs and WIDER label files only ever raise a normal error (self-test with 2 000 random inputs).

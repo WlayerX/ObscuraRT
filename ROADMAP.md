@@ -58,6 +58,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - Preprocess on the GPU: RGBA → model input (resize/letterbox) as another compute pass.
 - [x] YuNet (OpenCV Zoo `face_detection_yunet_2023mar.onnx`, MIT) converts to ncnn with pnnx 20261020 (`tools/get_yunet.sh`, fp32 weights, fixed 640×640 input). On a synthetic 640×640 input, all 12 outputs match onnxruntime 1.32 within 1e-4 on the ncnn CPU and on the RTX 4060 Laptop in fp32. With fp16 arithmetic (RTX 4060, Radeon 760M) the face score differs by at most 0.0045. **Not yet checked on images with real faces** (the synthetic input has none, so `obj` is about 0 everywhere).
 - [x] `--detector yunet`: YuNet on ncnn (Vulkan or CPU), CPU preprocessing (YUYV → BGR letterbox, nearest), one command buffer for all 12 outputs, CPU decode + NMS. Live: one face in every frame on all four device/precision runs; no box on 300 test-pattern frames.
+- [x] Bilinear (anti-aliased) model input instead of nearest-neighbour; `resize=nearest` for comparison
 - [ ] Preprocess on the GPU, and use the shared device in the app (headless first), so the model input never goes through the CPU.
 - [x] Evaluation tool: `obscura_eval` (WIDER FACE format; fully hidden / coverage / recall by face size, over-hiding)
 - [ ] Accuracy check on a public face set with known boxes (license to be checked first), not only a live demo: run `obscura_eval` with YuNet, tune `score` and `--pad` for "fully hidden" rather than for IoU.

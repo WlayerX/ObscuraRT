@@ -39,4 +39,15 @@ struct YunetDecodeParams {
 /// size does not match `input / stride`.
 void yunetDecode(const YunetLevel* levels, int level_count, const YunetDecodeParams& p, std::vector<Box>& out);
 
+enum class YunetResize { Nearest, Linear };
+
+/// YUYV (BT.601 limited range) frame -> planar B, G, R floats (0..255) of a square
+/// `input` x `input` model input, letterboxed into the top-left corner, rest 0.
+/// Linear: bilinear sampling with the same pixel-centre convention as OpenCV's
+/// INTER_LINEAR (a 2:1 downscale averages 2x2 pixels, so fine detail does not alias);
+/// Y, U and V are interpolated and then converted. Nearest: one source pixel per output
+/// pixel. Returns the scale (model pixels per frame pixel).
+float yunetPreprocess(const uint8_t* yuyv, uint32_t width, uint32_t height, int input, YunetResize mode, float* b,
+                      float* g, float* r);
+
 }  // namespace obscura
