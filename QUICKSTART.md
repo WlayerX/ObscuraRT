@@ -25,6 +25,7 @@ You should see a moving test pattern with three subjects pixelated and their box
 | Replay it at camera speed | `./build/obscura_rt --input file:clip.yuyv --res 640x480 --fps 30` |
 | Benchmark, CSV | `./build/obscura_rt --headless --frames 1100 --warmup 100 --csv run.csv && python3 tools/summarize.py run.csv` |
 | Full benchmark set for one device | `tools/bench.sh my-gpu-name [--device N]` |
+| How many faces does YuNet hide? (WIDER FACE val, after the ncnn + YuNet setup) | `./build/obscura_eval --gt wider_face_split/wider_face_val_bbx_gt.txt --images WIDER_val/images --detector yunet:gpu=cpu --pad 16` |
 | Save a frame | `./build/obscura_rt --headless --frames 30 --dump out.ppm` |
 
 ## Window keys

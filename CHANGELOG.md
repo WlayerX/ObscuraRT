@@ -18,6 +18,9 @@
 ### Fixes
 - **MJPEG colour range.** Webcam MJPEG frames are full-range JPEG (Y and C 0..255, `V4L2_COLORSPACE_JPEG`), but they were passed on as if they were limited-range BT.601 YUYV, which crushed blacks and clipped whites in the shown frame and in the face detector's input. They are now rescaled to limited range when decoded (a lookup table per sample).
 
+### Evaluation
+- **`obscura_eval`**: runs any detector (and `--pad`) on JPEG images with WIDER FACE style labels. Per face height it reports the share of faces fully hidden (≥ 95 % covered by the union of hidden boxes), mean coverage and IoU ≥ 0.5 recall, plus how much of the image is hidden outside faces, so `score` and `--pad` can be tuned for privacy rather than for detection IoU.
+
 ### Long runs
 - The CSV is streamed as frames complete instead of being written at exit, and the exit summary uses a fixed-size random sample (exact up to 131 072 frames), so memory no longer grows with the run. 200 000 frames: peak RSS 101 MB, against 91 MB for 2 000.
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #include "detector.h"
+#include "eval.h"
 #include "frame_pipeline.h"
 #include "frame_source.h"
 #include "mjpeg.h"
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -437,6 +439,45 @@ int main(int argc, char** argv) {
             ok &= drop.dropped() > 0;
             check("capture thread drops the oldest frames for a slow consumer", ok,
                   std::to_string(drop.dropped()) + " dropped");
+        }
+
+        // Evaluation: WIDER ground-truth parsing, exact coverage of a face by a union of boxes,
+        // and the per-size statistics.
+        {
+            std::istringstream gt(
+                "0--Parade/a.jpg\n2\n10 10 20 20 0 0 0 0 0 0 \n50 50 4 4 0 0 0 1 0 0 \n"
+                "0--Parade/b.jpg\n0\n0 0 0 0 0 0 0 0 0 0 \n"
+                "1--Handshaking/c.jpg\r\n1\r\n5 6 100 200 2 0 0 0 1 0\r\n");
+            const auto set = parseWiderGt(gt);
+            bool ok = set.size() == 3 && set[0].faces.size() == 2 && set[0].faces[0].x1 == 30 &&
+                      set[0].faces[1].cls == 1 && set[1].faces.empty() && set[2].path == "1--Handshaking/c.jpg" &&
+                      set[2].faces[0].y1 == 206;
+            check("WIDER ground truth: boxes, invalid flag, empty images, CRLF", ok);
+
+            bool threw = false;
+            std::istringstream broken("x.jpg\n3\n1 2 3 4\n");
+            try {
+                parseWiderGt(broken);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            check("WIDER ground truth: truncated file is an error", threw);
+
+            const Box face{0, 0, 10, 10};
+            ok = coverage(face, {}) == 0.0 && coverage(face, {Box{-5, -5, 20, 20}}) == 1.0 &&
+                 coverage(face, {Box{0, 0, 5, 10}, Box{0, 0, 5, 10}}) == 0.5 &&     // duplicates count once
+                 coverage(face, {Box{0, 0, 6, 10}, Box{4, 0, 10, 5}}) == 0.8 &&     // overlap counts once
+                 std::abs(coverage(face, {Box{2, 2, 4, 4}}) - 0.04) < 1e-12;
+            check("coverage is the exact union area inside the face", ok);
+
+            EvalStats st;
+            st.add(100, 100, {Box{0, 0, 10, 10}, Box{50, 50, 90, 90}, Box{0, 0, 5, 5, 1.0f, 1}},
+                   {Box{0, 0, 10, 10}, Box{60, 60, 90, 90}});
+            const auto t = st.total();
+            ok = t.faces == 2 && t.hidden == 1 && t.detected == 2 && st.buckets[0].hidden == 1 &&
+                 st.buckets[2].faces == 1 && std::abs(st.buckets[2].coverage_sum - 0.5625) < 1e-9 &&
+                 st.hidden_area == 1000.0 && st.hidden_outside_faces == 0.0;
+            check("evaluation statistics by face size, invalid faces skipped", ok);
         }
 
         // Reservoir: exact below capacity, bounded memory and a fair sample above it.

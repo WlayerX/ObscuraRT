@@ -90,6 +90,7 @@ add_library(obscura_core STATIC
   src/ncnn_device.cpp
   src/frame_sink.cpp
   src/yunet_decode.cpp
+  src/eval.cpp
   src/yunet_detector.cpp)
 add_dependencies(obscura_core obscura_shaders)
 target_include_directories(obscura_core PUBLIC include PRIVATE ${SHADER_OUT_DIR})
@@ -110,6 +111,10 @@ target_link_libraries(obscura_rt PRIVATE obscura_core glfw)
 target_compile_definitions(obscura_rt PRIVATE
   OBSCURA_VERSION="${PROJECT_VERSION}-dev" OBSCURA_GIT_REV="${OBSCURA_GIT_REV}")
 target_compile_options(obscura_rt PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+
+add_executable(obscura_eval src/eval_main.cpp)
+target_link_libraries(obscura_eval PRIVATE obscura_core)
+target_compile_options(obscura_eval PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
 
 if(OBSCURA_BUILD_TESTS)
   enable_testing()

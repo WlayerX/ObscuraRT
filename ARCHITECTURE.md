@@ -21,6 +21,7 @@
 | `include/detector.h`, `src/detector.cpp` | `Detector` interface (+ `validate()` at start) + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `detectOrHideAll` (a detector error hides the whole frame); `padAndClip` |
 | `include/presenter.h`, `src/presenter.cpp` | GLFW window, swapchain, `vkCmdBlitImage` to the swapchain (letterboxed, optional side by side), keys |
 | `src/main.cpp` | CLI (option checks, `--unsafe-debug` gate), frame loop, streamed CSV, fixed-memory summary (`Reservoir` in `include/stats.h`) |
+| `include/eval.h`, `src/eval.cpp`, `src/eval_main.cpp` | `obscura_eval`: WIDER ground-truth parser, exact union coverage, per-size statistics; runs the same detector + padding as `obscura_rt` on still images |
 | `src/reference.cpp`, `tests/selftest.cpp` | CPU reference + GPU self-test |
 
 ## One frame
