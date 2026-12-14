@@ -13,7 +13,9 @@
 
 namespace obscura {
 
-enum class AnonMode : uint32_t { Pixelate = 0, Fill = 1 };
+/// Blur: block averages, bilinearly interpolated (same information as Pixelate with
+/// the same block size; blocks below kMinBlurBlock are raised to it).
+enum class AnonMode : uint32_t { Pixelate = 0, Fill = 1, Blur = 2 };
 /// Which anonymize shader to run. Auto picks by block size; the others exist for benchmarking.
 enum class AnonKernel : uint32_t { Auto = 0, Serial = 1, Group = 2 };
 
@@ -53,6 +55,7 @@ public:
     /// larger ones use anonymize.comp (one workgroup per block). Chosen by measurement,
     /// see bench/results.
     static constexpr uint32_t kSerialMaxBlock = 8;
+    static constexpr uint32_t kMinBlurBlock = 4;  // bounds the size of the block-average grid
 
     /// `readback`: copy raw and anonymized RGBA to host memory (debug dumps).
     /// `encode_output`: convert the anonymized image to YUYV in host memory every frame
@@ -109,6 +112,7 @@ private:
         Buffer staging;       // host-visible YUYV (read by the convert pass directly with direct upload)
         Buffer yuyv;          // device-local YUYV (not used with direct upload)
         Buffer boxes;         // host-visible ivec4[kMaxBoxes]
+        Buffer blur_grid;     // device-local vec4 per block (blur mode)
         Image rgba;           // converted frame (raw)
         Image out;            // anonymized frame
         Buffer readback;      // optional host copy of `out`
@@ -135,6 +139,7 @@ private:
     VkDescriptorSetLayout convert_dsl_ = VK_NULL_HANDLE, anon_dsl_ = VK_NULL_HANDLE, encode_dsl_ = VK_NULL_HANDLE;
     VkPipelineLayout convert_layout_ = VK_NULL_HANDLE, anon_layout_ = VK_NULL_HANDLE, encode_layout_ = VK_NULL_HANDLE;
     VkPipeline convert_pipe_ = VK_NULL_HANDLE, anon_pipe_ = VK_NULL_HANDLE, anon_serial_pipe_ = VK_NULL_HANDLE,
+               anon_blur_pipe_ = VK_NULL_HANDLE,
                encode_pipe_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;

@@ -10,6 +10,7 @@
 | `include/frame_pipeline.h`, `src/frame_pipeline.cpp` | per-frame GPU work: upload → YUYV→RGBA → anonymize [→ encode for `--output`], two frames in flight, timestamp queries, optional readback |
 | `shaders/yuyv_to_rgba.comp` | one invocation per pixel pair, BT.601 limited range; writes both the raw and the output image, so the output starts as a copy of the frame without a separate copy pass |
 | `shaders/anonymize.comp` | one 16×16 workgroup per image-aligned block that intersects a box: shared-memory block average or solid fill, optional outlines |
+| `shaders/anonymize_blur.comp` | `--mode blur`, second pass: bilinear interpolation of the block averages that `anonymize.comp` stored in a per-slot grid buffer (first pass), so blur carries the same information as pixelation |
 | `shaders/anonymize_serial.comp` | same result, one invocation per block; used for blocks ≤ 8 px where it is faster |
 | `shaders/rgba_to_yuyv.comp` | `--output` only: the **anonymized** image → packed YUYV (BT.601 limited range) in a host-visible buffer; the raw image is never bound to it |
 | `include/frame_sink.h`, `src/frame_sink.cpp` | output sinks: raw YUYV file, stdout (`file:-`), V4L2 output device (v4l2loopback) via `VIDIOC_S_FMT` + `write()` |

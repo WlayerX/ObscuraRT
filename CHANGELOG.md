@@ -20,6 +20,9 @@
 - **`--event-log PATH`** (JSON Lines, appended and flushed per event) and **`--event-interval S`** (default 60, 0 = no status events): `start` with every setting that decides what gets hidden, periodic `status` (frames, fps, mean boxes, frames without boxes, detector errors, GPU ms), rate-limited `detector_error`, `input_lost` / `input_reconnected` / `input_gave_up` from the reconnecting camera, and `stop` with its reason (frame limit, signal, window closed, input ended/lost, output closed, or the error). No image content and no box coordinates.
 - **`packaging/`**: a hardened systemd unit (`DynamicUser`, only `video4linux` and `drm` devices, no network, read-only system) and a commented example config for camera → v4l2loopback.
 
+### Anonymization
+- **`--mode blur`**: block averages on the image-aligned grid, bilinearly interpolated inside the boxes (two passes: `anonymize.comp` stores the averages of the blocks in and around the boxes, `anonymize_blur.comp` interpolates). It keeps exactly the information pixelation with the same block keeps (a self-test reorders pixels inside every block and checks the output does not change); blocks below 4 px are raised to 4, and below 8 px still need `--unsafe-debug`. The M key cycles pixelate → fill → blur.
+
 ### Fixes
 - **MJPEG colour range.** Webcam MJPEG frames are full-range JPEG (Y and C 0..255, `V4L2_COLORSPACE_JPEG`), but they were passed on as if they were limited-range BT.601 YUYV, which crushed blacks and clipped whites in the shown frame and in the face detector's input. They are now rescaled to limited range when decoded (a lookup table per sample).
 

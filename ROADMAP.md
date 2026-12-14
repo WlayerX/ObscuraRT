@@ -39,6 +39,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Replay pacing (`--fps` for file/test input)
 - [x] Unattended operation: `--config FILE`, JSON Lines `--event-log` (start/stop with settings, periodic status, detector errors, camera lost/reconnected; no pixels, no box positions), hardened systemd unit and example config in `packaging/`
 - [ ] Run the systemd unit for a few days on a real camera + v4l2loopback
+- [x] `--mode blur` (interpolated block averages: as private as pixelate with the same block), GPU vs CPU tested
 
 ### Performance pass (Dec 2026)
 - [x] Workgroup-per-block anonymize kernel with shared-memory reduction; the serial kernel is kept for ≤ 8 px blocks (crossover measured on both GPUs)
@@ -75,7 +76,6 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 
 ## Later (2027)
 - Permissive default detector decided (licensing, see README)
-- Blur mode
 - Encoded video file output inside ObscuraRT, Vulkan Video encode (until then `--output file:-` into ffmpeg)
 - `VK_KHR_present_wait` "present completed" timing, calibrated CPU/GPU timestamps
 - Investigate importing V4L2 buffers directly (dma-buf → `VK_EXT_external_memory_dma_buf`) to remove the staging memcpy

@@ -1,0 +1,75 @@
+// ObscuraRT - blur mode, second pass.
+//
+// The first pass (anonymize.comp, MODE_BLUR) stored the average colour of every block
+// within one block of a box in `grid`. Here every pixel inside a box gets the bilinear
+// interpolation of the four nearest block averages (block centres on the image-aligned
+// grid). The output looks blurred, but it is computed from block averages only, so it
+// carries no more of the original than pixelation with the same block size.
+//
+// One invocation per pixel; the dispatch covers the boxes' bounding rectangle, which
+// starts at pixel (origin_x, origin_y).
+// Keep in sync with cpuAnonymize() in src/reference.cpp.
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba8, binding = 1) uniform writeonly image2D dst;
+layout(std430, binding = 2) readonly buffer Boxes { ivec4 box[]; } boxes;
+layout(std430, binding = 3) readonly buffer Grid { vec4 g[]; } grid;
+
+layout(push_constant) uniform PC {
+    uint width;
+    uint height;
+    uint box_count;
+    uint mode;
+    uint block;
+    uint flags;
+    uint origin_x;
+    uint origin_y;
+    vec4 fill;
+} pc;
+
+const uint FLAG_OUTLINE = 1u;
+const uint FLAG_SKIP_ANON = 2u;
+const int OUTLINE_PX = 2;
+
+bool insideAnyBox(ivec2 p) {
+    for (uint i = 0u; i < pc.box_count; ++i) {
+        ivec4 b = boxes.box[i];
+        if (p.x >= b.x && p.x < b.z && p.y >= b.y && p.y < b.w) return true;
+    }
+    return false;
+}
+
+bool onAnyOutline(ivec2 p) {
+    for (uint i = 0u; i < pc.box_count; ++i) {
+        ivec4 b = boxes.box[i];
+        if (p.x >= b.x && p.x < b.z && p.y >= b.y && p.y < b.w &&
+            (p.x < b.x + OUTLINE_PX || p.x >= b.z - OUTLINE_PX || p.y < b.y + OUTLINE_PX || p.y >= b.w - OUTLINE_PX))
+            return true;
+    }
+    return false;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy) + ivec2(pc.origin_x, pc.origin_y);
+    if (p.x >= int(pc.width) || p.y >= int(pc.height)) return;
+    if ((pc.flags & FLAG_OUTLINE) != 0u && onAnyOutline(p)) {
+        imageStore(dst, p, vec4(0.1, 1.0, 0.2, 1.0));
+        return;
+    }
+    if ((pc.flags & FLAG_SKIP_ANON) != 0u || !insideAnyBox(p)) return;
+
+    int bs = int(pc.block);
+    ivec2 cells = (ivec2(int(pc.width), int(pc.height)) + bs - 1) / bs;
+    vec2 f = (vec2(p) + 0.5) / float(bs) - 0.5;  // position in block units, 0 = first block centre
+    ivec2 i0 = ivec2(floor(f));
+    vec2 t = f - vec2(i0);
+    ivec2 a = clamp(i0, ivec2(0), cells - 1);
+    ivec2 c = clamp(i0 + 1, ivec2(0), cells - 1);
+    vec3 v00 = grid.g[a.y * cells.x + a.x].rgb, v10 = grid.g[a.y * cells.x + c.x].rgb;
+    vec3 v01 = grid.g[c.y * cells.x + a.x].rgb, v11 = grid.g[c.y * cells.x + c.x].rgb;
+    vec3 colour = mix(mix(v00, v10, t.x), mix(v01, v11, t.x), t.y);
+    imageStore(dst, p, vec4(colour, 1.0));
+}

@@ -13,6 +13,9 @@
 //                  box moves.
 //   MODE_FILL:     every pixel of a box gets pc.fill (strongest mode; nothing of the
 //                  original survives).
+//   MODE_BLUR:     first of two passes: the average of every block within one block of
+//                  a box goes to `grid`; dst is not written here. anonymize_blur.comp
+//                  then interpolates those averages inside the boxes.
 //
 // Boxes are pixel rectangles [x0, y0, x1, y1) already clipped to the image.
 // Keep in sync with cpuAnonymize() in src/reference.cpp.
@@ -24,6 +27,7 @@ layout(local_size_x = 16, local_size_y = 16) in;
 layout(rgba8, binding = 0) uniform readonly image2D src;
 layout(rgba8, binding = 1) uniform writeonly image2D dst;
 layout(std430, binding = 2) readonly buffer Boxes { ivec4 box[]; } boxes;
+layout(std430, binding = 3) writeonly buffer Grid { vec4 g[]; } grid;
 
 layout(push_constant) uniform PC {
     uint width;
@@ -39,6 +43,7 @@ layout(push_constant) uniform PC {
 
 const uint MODE_PIXELATE = 0u;
 const uint MODE_FILL = 1u;
+const uint MODE_BLUR = 2u;
 const uint FLAG_OUTLINE = 1u;     // draw box borders (debug view)
 const uint FLAG_SKIP_ANON = 2u;   // anonymization disabled: outlines only
 const int OUTLINE_PX = 2;
@@ -71,10 +76,13 @@ void main() {
     ivec2 b0 = (ivec2(gl_WorkGroupID.xy) + ivec2(pc.origin_x, pc.origin_y)) * bs;
     ivec2 b1 = min(b0 + ivec2(bs), size);
 
-    // Workgroup-uniform early exit: does any box touch this block?
+    // Workgroup-uniform early exit: does any box touch this block? (Blur also needs the
+    // blocks next to a box, for the interpolation at its edge.)
+    bool blur = pc.mode == MODE_BLUR;
+    int grow = blur ? bs : 0;
     bool touched = false;
     for (uint i = 0u; i < pc.box_count && !touched; ++i) {
-        ivec4 b = boxes.box[i];
+        ivec4 b = boxes.box[i] + ivec4(-grow, -grow, grow, grow);
         touched = max(b0.x, b.x) < min(b1.x, b.z) && max(b0.y, b.y) < min(b1.y, b.w);
     }
     if (!touched) return;
@@ -86,7 +94,7 @@ void main() {
     uint lane = gl_LocalInvocationIndex;
 
     vec3 colour = pc.fill.rgb;
-    if (anonymize && pc.mode == MODE_PIXELATE) {
+    if (anonymize && (pc.mode == MODE_PIXELATE || blur)) {
         vec3 s = vec3(0.0);
         for (uint k = lane; k < n; k += LANES) {
             ivec2 p = b0 + ivec2(int(k % uint(bsize.x)), int(k / uint(bsize.x)));
@@ -99,6 +107,13 @@ void main() {
             barrier();
         }
         colour = partial[0] / float(n);
+    }
+    if (blur) {
+        if (lane == 0u) {
+            ivec2 cell = b0 / bs;
+            grid.g[cell.y * ((size.x + bs - 1) / bs) + cell.x] = vec4(colour, 1.0);
+        }
+        return;  // outlines and box pixels are written by anonymize_blur.comp
     }
 
     for (uint k = lane; k < n; k += LANES) {

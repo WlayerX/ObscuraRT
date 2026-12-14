@@ -52,7 +52,7 @@ endif()
 
 # ---- shaders: GLSL -> SPIR-V, embedded into the binary as uint32 arrays
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp
+set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp shaders/anonymize_blur.comp
             shaders/rgba_to_yuyv.comp)
 set(SHADER_INCS)
 foreach(src ${SHADERS})

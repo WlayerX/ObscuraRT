@@ -22,6 +22,9 @@ const uint32_t kAnonymizeSpv[] = {
 const uint32_t kAnonymizeSerialSpv[] = {
 #include "anonymize_serial.comp.spv.inc"
 };
+const uint32_t kAnonymizeBlurSpv[] = {
+#include "anonymize_blur.comp.spv.inc"
+};
 const uint32_t kEncodeSpv[] = {
 #include "rgba_to_yuyv.comp.spv.inc"
 };
@@ -100,6 +103,7 @@ FramePipeline::~FramePipeline() {
         ctx_.destroyBuffer(s.staging);
         ctx_.destroyBuffer(s.yuyv);
         ctx_.destroyBuffer(s.boxes);
+        ctx_.destroyBuffer(s.blur_grid);
         ctx_.destroyBuffer(s.readback);
         ctx_.destroyBuffer(s.readback_raw);
         ctx_.destroyBuffer(s.encoded);
@@ -114,6 +118,7 @@ FramePipeline::~FramePipeline() {
     vkDestroyPipeline(dev, convert_pipe_, nullptr);
     vkDestroyPipeline(dev, anon_pipe_, nullptr);
     vkDestroyPipeline(dev, anon_serial_pipe_, nullptr);
+    vkDestroyPipeline(dev, anon_blur_pipe_, nullptr);
     vkDestroyPipeline(dev, encode_pipe_, nullptr);
     vkDestroyPipelineLayout(dev, convert_layout_, nullptr);
     vkDestroyPipelineLayout(dev, anon_layout_, nullptr);
@@ -147,7 +152,8 @@ void FramePipeline::createPipelines() {
     convert_dsl_ = makeDsl(
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
     anon_dsl_ = makeDsl(
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
     encode_dsl_ = makeDsl({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
 
     auto makeLayout = [&](VkDescriptorSetLayout dsl, uint32_t pc_size) {
@@ -181,10 +187,11 @@ void FramePipeline::createPipelines() {
     convert_pipe_ = makePipeline(kConvertSpv, sizeof(kConvertSpv), convert_layout_);
     anon_pipe_ = makePipeline(kAnonymizeSpv, sizeof(kAnonymizeSpv), anon_layout_);
     anon_serial_pipe_ = makePipeline(kAnonymizeSerialSpv, sizeof(kAnonymizeSerialSpv), anon_layout_);
+    anon_blur_pipe_ = makePipeline(kAnonymizeBlurSpv, sizeof(kAnonymizeBlurSpv), anon_layout_);
     if (encode_enabled_) encode_pipe_ = makePipeline(kEncodeSpv, sizeof(kEncodeSpv), encode_layout_);
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * kFramesInFlight},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 * kFramesInFlight},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * kFramesInFlight},
     };
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -207,6 +214,8 @@ void FramePipeline::createSlot(uint32_t i) {
                                    false);
     }
     s.boxes = ctx_.createBuffer(sizeof(int32_t) * 4 * kMaxBoxes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
+    s.blur_grid = ctx_.createBuffer(VkDeviceSize(divUp(width_, kMinBlurBlock)) * divUp(height_, kMinBlurBlock) * 16,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
     s.rgba = ctx_.createImage(width_, height_, VK_FORMAT_R8G8B8A8_UNORM, kImageUsage);
     s.out = ctx_.createImage(width_, height_, VK_FORMAT_R8G8B8A8_UNORM, kImageUsage);
     if (readback_enabled_) {
@@ -229,6 +238,7 @@ void FramePipeline::createSlot(uint32_t i) {
 
     VkDescriptorBufferInfo yuyv_info{direct_upload_ ? s.staging.buffer : s.yuyv.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo box_info{s.boxes.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo grid_info{s.blur_grid.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorImageInfo rgba_info{VK_NULL_HANDLE, s.rgba.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo out_info{VK_NULL_HANDLE, s.out.view, VK_IMAGE_LAYOUT_GENERAL};
 
@@ -250,6 +260,7 @@ void FramePipeline::createSlot(uint32_t i) {
         write(s.anon_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &rgba_info),
         write(s.anon_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &out_info),
         write(s.anon_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &box_info, nullptr),
+        write(s.anon_set, 3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &grid_info, nullptr),
     };
     vkUpdateDescriptorSets(dev, uint32_t(std::size(writes)), writes, 0, nullptr);
 
@@ -370,7 +381,8 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
     if (run_anon) {
         memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        const uint32_t block = std::clamp<uint32_t>(params.block, 1, 256);
+        const bool blur = params.mode == AnonMode::Blur;
+        const uint32_t block = std::clamp<uint32_t>(params.block, blur ? kMinBlurBlock : 1, 256);
         AnonPC apc{};
         apc.width = width_;
         apc.height = height_;
@@ -382,8 +394,8 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
         apc.fill[1] = params.fill[1];
         apc.fill[2] = params.fill[2];
         apc.fill[3] = 1.0f;
-        const bool serial = params.kernel == AnonKernel::Serial ||
-                            (params.kernel == AnonKernel::Auto && block <= kSerialMaxBlock);
+        const bool serial = !blur && (params.kernel == AnonKernel::Serial ||
+                                      (params.kernel == AnonKernel::Auto && block <= kSerialMaxBlock));
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, serial ? anon_serial_pipe_ : anon_pipe_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, anon_layout_, 0, 1, &s.anon_set, 0, nullptr);
         // Dispatch only the blocks covering the boxes' bounding rectangle.
@@ -394,9 +406,16 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
             x1 = std::max(x1, boxes[i].x1);
             y1 = std::max(y1, boxes[i].y1);
         }
-        const uint32_t bx0 = uint32_t(std::max(x0, 0)) / block, by0 = uint32_t(std::max(y0, 0)) / block;
-        const uint32_t bx1 = divUp(uint32_t(std::clamp<int32_t>(x1, 0, int32_t(width_))), block);
-        const uint32_t by1 = divUp(uint32_t(std::clamp<int32_t>(y1, 0, int32_t(height_))), block);
+        const int32_t px0 = std::max(x0, 0), py0 = std::max(y0, 0);
+        const int32_t px1 = std::clamp<int32_t>(x1, 0, int32_t(width_)), py1 = std::clamp<int32_t>(y1, 0, int32_t(height_));
+        uint32_t bx0 = uint32_t(px0) / block, by0 = uint32_t(py0) / block;
+        uint32_t bx1 = divUp(uint32_t(px1), block), by1 = divUp(uint32_t(py1), block);
+        if (blur && bx1 > bx0 && by1 > by0) {  // the neighbouring blocks feed the interpolation
+            bx0 = bx0 > 0 ? bx0 - 1 : 0;
+            by0 = by0 > 0 ? by0 - 1 : 0;
+            bx1 = std::min(bx1 + 1, divUp(width_, block));
+            by1 = std::min(by1 + 1, divUp(height_, block));
+        }
         if (bx1 > bx0 && by1 > by0) {
             apc.origin_x = bx0;
             apc.origin_y = by0;
@@ -405,6 +424,15 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
                 vkCmdDispatch(cmd, divUp(bx1 - bx0, 8), divUp(by1 - by0, 8), 1);
             else  // one 16x16 workgroup per block, shared-memory reduction
                 vkCmdDispatch(cmd, bx1 - bx0, by1 - by0, 1);
+            if (blur) {  // second pass: interpolate the block averages inside the boxes
+                memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                apc.origin_x = uint32_t(px0);
+                apc.origin_y = uint32_t(py0);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, anon_blur_pipe_);
+                vkCmdPushConstants(cmd, anon_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof apc, &apc);
+                vkCmdDispatch(cmd, divUp(uint32_t(px1 - px0), 16), divUp(uint32_t(py1 - py0), 16), 1);
+            }
         }
     }
     if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries_, q0 + 3);

@@ -125,7 +125,8 @@ void usage() {
         "                      frame; 'full' hides that whole frame                [full]\n"
         "  --pad N             grow every box by N pixels (N >= 0)                 [0]\n"
         "  --hold N            keep a box N frames after the detector loses it     [0]\n"
-        "  --mode M            pixelate | fill                                     [pixelate]\n"
+        "  --mode M            pixelate | blur | fill                              [pixelate]\n"
+        "                      blur = block averages smoothed (as private as pixelate)\n"
         "  --block N           pixelation block size in pixels, 8-256              [16]\n"
         "  --fill R,G,B        fill colour, 0-255 each                             [0,0,0]\n"
         "  --outline           draw box borders (debug view)\n"
@@ -253,7 +254,8 @@ std::optional<Options> parse(int argc, char** argv) {
             std::string m = val();
             if (m == "pixelate") o.anon.mode = AnonMode::Pixelate;
             else if (m == "fill") o.anon.mode = AnonMode::Fill;
-            else throw std::runtime_error("bad --mode (pixelate | fill)");
+            else if (m == "blur") o.anon.mode = AnonMode::Blur;
+            else throw std::runtime_error("bad --mode (pixelate | blur | fill)");
         }
         else if (a == "--block") o.anon.block = uint32_t(parseUint(a, val(), 1, 256));
         else if (a == "--fill") {
@@ -310,7 +312,7 @@ std::optional<Options> parse(int argc, char** argv) {
         if (!o.dump_raw.empty()) refuse("--dump-raw");
         if (!o.record.empty()) refuse("--record");
         if (o.detector == "none") refuse("--detector none");
-        if (o.anon.mode == AnonMode::Pixelate && o.anon.block < kMinSafeBlock)
+        if (o.anon.mode != AnonMode::Fill && o.anon.block < kMinSafeBlock)
             refuse("--block " + std::to_string(o.anon.block) + " (below " + std::to_string(kMinSafeBlock) + " px)");
     }
     return o;
@@ -342,7 +344,7 @@ std::string kernelRelease() {
     return s;
 }
 
-const char* modeName(AnonMode m) { return m == AnonMode::Fill ? "fill" : "pixelate"; }
+const char* modeName(AnonMode m) { return m == AnonMode::Fill ? "fill" : m == AnonMode::Blur ? "blur" : "pixelate"; }
 
 struct Row {
     uint64_t frame = 0;
@@ -597,10 +599,10 @@ int run(const Options& o) {
             if (ev.toggle_anon) anon.enabled = !anon.enabled;
             if (ev.toggle_outline) anon.outline = !anon.outline;
             if (ev.toggle_sbs) sbs = !sbs;
-            if (ev.next_mode) anon.mode = anon.mode == AnonMode::Pixelate ? AnonMode::Fill : AnonMode::Pixelate;
+            if (ev.next_mode) anon.mode = AnonMode((uint32_t(anon.mode) + 1) % 3);  // pixelate -> fill -> blur
             if (ev.block_delta) anon.block = uint32_t(std::clamp<int>(int(anon.block) + ev.block_delta, int(min_block), 128));
-            // M can switch a small fill-mode block back to pixelate: keep the safe minimum.
-            if (!o.unsafe_debug && anon.mode == AnonMode::Pixelate && anon.block < kMinSafeBlock) anon.block = kMinSafeBlock;
+            // M can switch a small fill-mode block back to pixelate or blur: keep the safe minimum.
+            if (!o.unsafe_debug && anon.mode != AnonMode::Fill && anon.block < kMinSafeBlock) anon.block = kMinSafeBlock;
         }
 
         FrameRef fr;

@@ -331,6 +331,49 @@ int main(int argc, char** argv) {
         testYunetDecode();
 
         // Direct upload (unified memory): same results without the staging copy.
+        // Blur: block averages interpolated, GPU vs CPU reference, and the privacy property
+        // that the result depends on the block averages only.
+        {
+            AnonParams blur;
+            blur.mode = AnonMode::Blur;
+            testCase(ctx, "blur 16px, boxes at the frame edges", 200, 120, {{0, 0, 70, 50}, {150, 90, 260, 200}}, blur, 31);
+            blur.block = 37;
+            testCase(ctx, "blur 37px blocks, odd height", 302, 171, {{5, 9, 290, 160}}, blur, 32);
+            blur.block = 2;  // raised to kMinBlurBlock
+            testCase(ctx, "blur with a 2px block (raised to 4)", 96, 64, {{10, 10, 50, 40}}, blur, 33);
+            blur.block = 16;
+            blur.outline = true;
+            blur.enabled = false;
+            testOutline(ctx, "blur mode, outline only (two-pass path)", blur);
+
+            // Reverse the order of the pixel pairs inside every 16-px block row: the block
+            // averages stay the same, every individual pixel moves. Blur must not notice.
+            const uint32_t w = 128, h = 64, bs = 16;
+            std::mt19937 rng(35);
+            std::vector<uint8_t> a(size_t(w) * h * 2), b;
+            for (auto& v : a) v = uint8_t(rng());
+            b = a;
+            for (uint32_t y = 0; y < h; ++y)
+                for (uint32_t x0 = 0; x0 < w; x0 += bs)
+                    for (uint32_t k = 0; k < bs / 2; ++k)
+                        std::memcpy(&b[(size_t(y) * w + x0 + 2 * k) * 2], &a[(size_t(y) * w + x0 + bs - 2 - 2 * k) * 2], 4);
+            AnonParams p;
+            p.mode = AnonMode::Blur;
+            p.block = bs;
+            std::vector<Box> boxes = {{8, 8, 120, 56}};
+            auto ra = runGpu(ctx, a, w, h, boxes, p, false), rb = runGpu(ctx, b, w, h, boxes, p, false);
+            int maxd = 0, moved = 0;
+            for (int y = 8; y < 56; ++y)
+                for (int x = 8; x < 120; ++x)
+                    for (int c = 0; c < 3; ++c) {
+                        const size_t i = (size_t(y) * w + x) * 4 + c;
+                        maxd = std::max(maxd, std::abs(int(ra.second[i]) - int(rb.second[i])));
+                        moved += ra.first[i] != rb.first[i];
+                    }
+            check("blur depends only on block averages", maxd <= 1 && moved > 1000,
+                  "max diff " + std::to_string(maxd) + ", raw pixels changed " + std::to_string(moved));
+        }
+
         {
             AnonParams pix;
             AnonParams fill;

@@ -34,6 +34,40 @@ void cpuAnonymize(const std::vector<uint8_t>& src, uint32_t w, uint32_t h, const
                   const AnonParams& p, std::vector<uint8_t>& dst) {
     dst = src;
     if (!p.enabled) return;
+    if (p.mode == AnonMode::Blur) {
+        // Block averages on the image-aligned grid, bilinearly interpolated between block
+        // centres (edges clamped). Matches anonymize.comp + anonymize_blur.comp.
+        const int bs = int(std::clamp<uint32_t>(p.block, FramePipeline::kMinBlurBlock, 256));
+        const int cw = (int(w) + bs - 1) / bs, ch = (int(h) + bs - 1) / bs;
+        std::vector<double> grid(size_t(cw) * ch * 3, 0.0);
+        for (int gy = 0; gy < ch; ++gy)
+            for (int gx = 0; gx < cw; ++gx) {
+                const int bx = gx * bs, by = gy * bs, ex = std::min(bx + bs, int(w)), ey = std::min(by + bs, int(h));
+                double* g = &grid[(size_t(gy) * cw + gx) * 3];
+                for (int y = by; y < ey; ++y)
+                    for (int x = bx; x < ex; ++x)
+                        for (int c = 0; c < 3; ++c) g[c] += src[(size_t(y) * w + x) * 4 + c] / 255.0;
+                for (int c = 0; c < 3; ++c) g[c] /= double((ex - bx) * (ey - by));
+            }
+        for (const Box& b : boxes)
+            for (int y = std::max(b.y0, 0); y < std::min(b.y1, int(h)); ++y)
+                for (int x = std::max(b.x0, 0); x < std::min(b.x1, int(w)); ++x) {
+                    const double fx = (x + 0.5) / bs - 0.5, fy = (y + 0.5) / bs - 0.5;
+                    const int ix = int(std::floor(fx)), iy = int(std::floor(fy));
+                    const double tx = fx - ix, ty = fy - iy;
+                    const int ax = std::clamp(ix, 0, cw - 1), cx = std::clamp(ix + 1, 0, cw - 1);
+                    const int ay = std::clamp(iy, 0, ch - 1), cy = std::clamp(iy + 1, 0, ch - 1);
+                    auto at = [&](int gx, int gy, int c) { return grid[(size_t(gy) * cw + gx) * 3 + c]; };
+                    uint8_t* o = dst.data() + (size_t(y) * w + x) * 4;
+                    for (int c = 0; c < 3; ++c) {
+                        const double top = at(ax, ay, c) + (at(cx, ay, c) - at(ax, ay, c)) * tx;
+                        const double bot = at(ax, cy, c) + (at(cx, cy, c) - at(ax, cy, c)) * tx;
+                        o[c] = toUnorm8(top + (bot - top) * ty);
+                    }
+                    o[3] = 255;
+                }
+        return;
+    }
     const int bs = int(std::clamp<uint32_t>(p.block, 1, 256));
     for (int by = 0; by < int(h); by += bs)
         for (int bx = 0; bx < int(w); bx += bs) {

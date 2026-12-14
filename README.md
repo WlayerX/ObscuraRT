@@ -49,7 +49,7 @@ Checked against the code on this branch on 14 Dec 2026.
 | `pattern` *(default for `--input test`)* | the test pattern's own moving subjects. This is an oracle for testing region anonymization, **not a detector**. | development and benchmarks |
 | `none` | nothing | debugging only |
 
-Pixelation with small blocks can sometimes be reversed by machine-learning models. `--mode fill` is the strongest mode, because nothing of the original survives inside a box. Every published result says which mode it was measured with.
+Pixelation with small blocks can sometimes be reversed by machine-learning models. `--mode fill` is the strongest mode, because nothing of the original survives inside a box. `--mode blur` looks like a blur but is built from the same block averages as pixelation (interpolated between block centres), so it keeps exactly as much of the original as `pixelate` with the same `--block`; it is not a Gaussian blur, which can be undone far more easily. On lavapipe, a whole 1280×720 frame costs 11.5 ms (pixelate), 13.9 ms (blur) and 4.6 ms (fill) of GPU time (CPU rasterizer; real GPUs are much faster). Every published result says which mode it was measured with.
 
 ## Measured results
 
@@ -157,7 +157,7 @@ positions.
 ./build/obscura_rt --config packaging/obscura-rt.conf --input v4l2:/dev/video2   # command line overrides the file
 ```
 
-Window keys: **M** pixelate/fill, **+/-** block size (not below 8 px), **B** box outlines, **Q/Esc** quit; with `--unsafe-debug` also **Space** anonymization on/off and **S** side-by-side. `--help` lists every option.
+Window keys: **M** pixelate → fill → blur, **+/-** block size (not below 8 px), **B** box outlines, **Q/Esc** quit; with `--unsafe-debug` also **Space** anonymization on/off and **S** side-by-side. `--help` lists every option.
 
 > `--side-by-side`, `--dump-raw`, `--record` and the Space/S keys show or store unanonymized frames, so they need `--unsafe-debug`. Use them only for local debugging, and only with people who agreed to be filmed.
 
