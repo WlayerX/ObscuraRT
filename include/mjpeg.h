@@ -42,6 +42,7 @@ public:
 private:
     bool decodeImpl(const uint8_t* jpeg, size_t size, uint32_t width, uint32_t height, uint8_t* yuyv,
                     bool allow_crop);
+    void resetDecoder();
     void* dec_ = nullptr;
     void* enc_ = nullptr;
     std::vector<uint8_t> planes_[3];

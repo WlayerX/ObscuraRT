@@ -403,6 +403,29 @@ int main(int argc, char** argv) {
             check("static boxes outside the frame are rejected at start", ok);
         }
 
+        // Text parsers on random input: they may reject it, but only with an exception.
+        {
+            std::mt19937 trng(43);
+            const std::string alphabet = "0123456789,;:+-.= \t\n#\"abcxyzstaticfullyunetpattern/";
+            int other = 0;
+            for (int it = 0; it < 2000; ++it) {
+                std::string t;
+                for (int k = 0, n = int(trng() % 40); k < n; ++k) t += alphabet[trng() % alphabet.size()];
+                try {
+                    auto d = makeDetector(t);
+                    d->validate(64, 48, false);
+                } catch (const std::runtime_error&) {
+                } catch (...) { ++other; }
+                try {
+                    std::istringstream in(t);
+                    parseWiderGt(in);
+                } catch (const std::runtime_error&) {
+                } catch (...) { ++other; }
+            }
+            check("detector specs and WIDER labels: random input only raises runtime_error", other == 0,
+                  std::to_string(other) + " other exceptions");
+        }
+
         // Combined detectors: union of the parts, each part validated, "none" refused.
         {
             auto d = makeDetector("static:1,2,3,4+static:10,10,5,5;20,20,5,5");
@@ -677,6 +700,40 @@ int main(int argc, char** argv) {
             std::vector<uint8_t> broken(jpeg.begin(), jpeg.begin() + 16);
             check("mjpeg rejects a truncated header", !codec.decode(broken.data(), broken.size(), w, h, back.data()));
             check("mjpeg rejects a size mismatch", !codec.decode(jpeg.data(), jpeg.size(), w * 2, h, back.data()));
+            // Damaged camera frames (bit flips, truncation, garbage): decode may succeed or fail,
+            // but must never crash or read/write out of bounds (run under ASan in CI).
+            {
+                std::mt19937 frng(41);
+                int decoded = 0, rejected = 0, stuck = 0;
+                for (int it = 0; it < 400; ++it) {
+                    std::vector<uint8_t> m = jpeg;
+                    switch (it % 4) {
+                    case 0:  // random bit flips
+                        for (int k = 0; k < 1 + int(frng() % 16); ++k) m[frng() % m.size()] ^= uint8_t(1u << (frng() % 8));
+                        break;
+                    case 1:  // truncated
+                        m.resize(1 + frng() % m.size());
+                        break;
+                    case 2:  // a run of garbage bytes
+                    {
+                        const size_t at = frng() % m.size(), n = std::min<size_t>(m.size() - at, 1 + frng() % 256);
+                        for (size_t k = 0; k < n; ++k) m[at + k] = uint8_t(frng());
+                        break;
+                    }
+                    default:  // header bytes damaged (dimensions, tables)
+                        for (int k = 0; k < 4; ++k) m[2 + frng() % std::min<size_t>(m.size() - 2, 600)] = uint8_t(frng());
+                    }
+                    if (codec.decode(m.data(), m.size(), w, h, back.data())) ++decoded;
+                    else ++rejected;
+                    uint32_t pw, ph;
+                    codec.probe(m.data(), m.size(), pw, ph);
+                    // The next good frame must decode: one bad frame must not break the decoder.
+                    if (!codec.decode(jpeg.data(), jpeg.size(), w, h, back.data())) ++stuck;
+                }
+                check("mjpeg survives 400 damaged frames, and good frames decode after each", stuck == 0,
+                      std::to_string(decoded) + " decoded, " + std::to_string(rejected) + " rejected, " +
+                          std::to_string(stuck) + " good frames failed after a bad one");
+            }
         } else {
             std::printf("skip  mjpeg round trip (built without libturbojpeg)\n");
         }

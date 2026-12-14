@@ -26,6 +26,8 @@
 - **`--mode blur`**: block averages on the image-aligned grid, bilinearly interpolated inside the boxes (two passes: `anonymize.comp` stores the averages of the blocks in and around the boxes, `anonymize_blur.comp` interpolates). It keeps exactly the information pixelation with the same block keeps (a self-test reorders pixels inside every block and checks the output does not change); blocks below 4 px are raised to 4, and below 8 px still need `--unsafe-debug`. The M key cycles pixelate → fill → blur.
 
 ### Fixes
+- **One corrupt MJPEG frame stopped the camera.** With libjpeg-turbo 2.1, a TurboJPEG handle that hit a corrupt stream stayed broken, so every following, valid frame was dropped too until the camera was reopened (after 3 s without frames, or never with `--reconnect 0`). The decoder handle is now replaced after any error or warning. A self-test feeds 400 damaged frames (bit flips, truncation, garbage, damaged headers) and checks that a good frame decodes after each one; it runs under ASan in CI.
+- Random detector specs and WIDER label files only ever raise a normal error (self-test with 2 000 random inputs).
 - **MJPEG colour range.** Webcam MJPEG frames are full-range JPEG (Y and C 0..255, `V4L2_COLORSPACE_JPEG`), but they were passed on as if they were limited-range BT.601 YUYV, which crushed blacks and clipped whites in the shown frame and in the face detector's input. They are now rescaled to limited range when decoded (a lookup table per sample).
 
 ### Evaluation

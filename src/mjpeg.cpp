@@ -50,11 +50,20 @@ bool MjpegDecoder::decode(const uint8_t* jpeg, size_t size, uint32_t width, uint
     return decodeImpl(jpeg, size, width, height, yuyv, false);
 }
 
+// libjpeg-turbo 2.1 can leave a TurboJPEG handle in a broken state after a corrupt
+// stream (every later, valid frame then fails with the same error), so a handle that
+// reported any error or warning is replaced. Costs microseconds, and only on bad frames.
+void MjpegDecoder::resetDecoder() {
+    if (dec_) tjDestroy(static_cast<tjhandle>(dec_));
+    dec_ = tjInitDecompress();
+}
+
 bool MjpegDecoder::probe(const uint8_t* jpeg, size_t size, uint32_t& width, uint32_t& height) {
     tjhandle h = static_cast<tjhandle>(dec_);
     int w = 0, hgt = 0, subsamp = 0, colorspace = 0;
     if (!h || tjDecompressHeader3(h, jpeg, static_cast<unsigned long>(size), &w, &hgt, &subsamp, &colorspace) != 0) {
         error_ = h ? tjGetErrorStr2(h) : "tjInitDecompress failed";
+        resetDecoder();
         return false;
     }
     width = uint32_t(w);
@@ -71,11 +80,13 @@ bool MjpegDecoder::decodeImpl(const uint8_t* jpeg, size_t size, uint32_t width, 
     tjhandle h = static_cast<tjhandle>(dec_);
     if (!h) {
         error_ = "tjInitDecompress failed";
+        resetDecoder();
         return false;
     }
     int w = 0, hgt = 0, subsamp = 0, colorspace = 0;
     if (tjDecompressHeader3(h, jpeg, static_cast<unsigned long>(size), &w, &hgt, &subsamp, &colorspace) != 0) {
         error_ = tjGetErrorStr2(h);
+        resetDecoder();
         return false;
     }
     const bool fits = allow_crop ? (uint32_t(w) >= width && uint32_t(hgt) >= height && (width & 1u) == 0)
@@ -97,10 +108,10 @@ bool MjpegDecoder::decodeImpl(const uint8_t* jpeg, size_t size, uint32_t width, 
     // TJFLAG_FASTDCT: the decoded frame is about to be anonymized, not archived.
     if (tjDecompressToYUVPlanes(h, jpeg, static_cast<unsigned long>(size), dst, w, strides, hgt, TJFLAG_FASTDCT) != 0) {
         // Warnings (e.g. a truncated frame from the camera) still produce a usable image.
-        if (tjGetErrorCode(h) == TJERR_FATAL) {
-            error_ = tjGetErrorStr2(h);
-            return false;
-        }
+        const bool fatal = tjGetErrorCode(h) == TJERR_FATAL;
+        if (fatal) error_ = tjGetErrorStr2(h);
+        resetDecoder();
+        if (fatal) return false;
     }
 
     // Chroma sample position for output pixel pair (2x, y) in each plane.
