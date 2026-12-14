@@ -52,8 +52,13 @@ uint32_t divUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 }  // namespace
 
 FramePipeline::FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback,
-                             bool encode_output)
-    : ctx_(ctx), width_(width), height_(height), readback_enabled_(readback), encode_enabled_(encode_output) {
+                             bool encode_output, bool direct_upload)
+    : ctx_(ctx),
+      width_(width),
+      height_(height),
+      readback_enabled_(readback),
+      encode_enabled_(encode_output),
+      direct_upload_(direct_upload) {
     if (width_ == 0 || height_ == 0 || (width_ & 1u))
         throw std::runtime_error("frame width must be even and non-zero (YUYV packs pixel pairs)");
 
@@ -194,9 +199,13 @@ void FramePipeline::createSlot(uint32_t i) {
     Slot& s = slots_[i];
     const VkDeviceSize yuyv_bytes = VkDeviceSize(width_) * height_ * 2;
 
-    s.staging = ctx_.createBuffer(yuyv_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
-    s.yuyv = ctx_.createBuffer(yuyv_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                               false);
+    if (direct_upload_) {
+        s.staging = ctx_.createBuffer(yuyv_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, false, true);
+    } else {
+        s.staging = ctx_.createBuffer(yuyv_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+        s.yuyv = ctx_.createBuffer(yuyv_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                   false);
+    }
     s.boxes = ctx_.createBuffer(sizeof(int32_t) * 4 * kMaxBoxes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true);
     s.rgba = ctx_.createImage(width_, height_, VK_FORMAT_R8G8B8A8_UNORM, kImageUsage);
     s.out = ctx_.createImage(width_, height_, VK_FORMAT_R8G8B8A8_UNORM, kImageUsage);
@@ -218,7 +227,7 @@ void FramePipeline::createSlot(uint32_t i) {
     s.convert_set = sets[0];
     s.anon_set = sets[1];
 
-    VkDescriptorBufferInfo yuyv_info{s.yuyv.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo yuyv_info{direct_upload_ ? s.staging.buffer : s.yuyv.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorBufferInfo box_info{s.boxes.buffer, 0, VK_WHOLE_SIZE};
     VkDescriptorImageInfo rgba_info{VK_NULL_HANDLE, s.rgba.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo out_info{VK_NULL_HANDLE, s.out.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -331,16 +340,23 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
         vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, q0 + 0);
     }
 
-    // 1. Upload: host-visible staging -> device-local buffer.
-    memoryBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                  VK_ACCESS_TRANSFER_READ_BIT);
-    VkBufferCopy region{0, 0, s.staging.size};
-    vkCmdCopyBuffer(cmd, s.staging.buffer, s.yuyv.buffer, 1, &region);
-    if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, queries_, q0 + 1);
+    if (direct_upload_) {
+        // 1. No upload: the convert pass reads the host-written staging buffer itself.
+        if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, q0 + 1);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_SHADER_READ_BIT);
+    } else {
+        // 1. Upload: host-visible staging -> device-local buffer.
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferCopy region{0, 0, s.staging.size};
+        vkCmdCopyBuffer(cmd, s.staging.buffer, s.yuyv.buffer, 1, &region);
+        if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, queries_, q0 + 1);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
 
     // 2. YUYV -> RGBA.
-    memoryBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     ConvertPC cpc{width_, height_};
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, convert_pipe_);
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, convert_layout_, 0, 1, &s.convert_set, 0, nullptr);

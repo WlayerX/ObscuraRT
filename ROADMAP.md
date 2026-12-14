@@ -34,6 +34,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Streamed CSV and fixed-memory summary for long runs
 - [x] CI: validation layers fail the self-test, ASan + UBSan job, ncnn + YuNet job; YuNet decode/NMS unit tests without ncnn
 - [x] Pinned downloads: pnnx archive SHA-256, ncnn tag → commit check
+- [x] `--direct-upload on`: skip the staging copy on unified memory (tested; to be measured on the 760M / Pi 5 before it becomes a default)
 - [x] Camera reconnect after a USB drop (`--reconnect S`); still to be tried with a real unplug
 - [x] Replay pacing (`--fps` for file/test input)
 

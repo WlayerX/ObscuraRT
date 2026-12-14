@@ -88,6 +88,7 @@ struct Options {
     OnDetectorError on_detector_error = OnDetectorError::Full;
     uint32_t reconnect_s = 10;   // cameras: reopen for up to N s after frames stop (0 = off)
     Toggle capture_thread = Toggle::Auto;
+    bool direct_upload = false;
 };
 
 void usage() {
@@ -144,6 +145,9 @@ void usage() {
         "  --list-devices      print Vulkan devices and exit\n"
         "  --device N          use device N from --list-devices                    [prefer discrete]\n"
         "  --validation        enable VK_LAYER_KHRONOS_validation\n"
+        "  --direct-upload T   on | off: the GPU reads the frame straight from host-visible\n"
+        "                      memory and the upload copy is skipped; meant for integrated\n"
+        "                      GPUs (not yet measured there, so off by default)    [off]\n"
         "  --quiet             no per-second log lines\n"
         "\n"
         "debugging\n"
@@ -193,6 +197,12 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--fps") o.fps = uint32_t(parseUint(a, val(), 0, 1000));
         else if (a == "--no-loop") o.loop = false;
         else if (a == "--reconnect") o.reconnect_s = uint32_t(parseUint(a, val(), 0, 86400));
+        else if (a == "--direct-upload") {
+            std::string m = val();
+            if (m == "on") o.direct_upload = true;
+            else if (m == "off") o.direct_upload = false;
+            else throw std::runtime_error("bad --direct-upload (on | off)");
+        }
         else if (a == "--capture-thread") {
             std::string m = val();
             if (m == "auto") o.capture_thread = Toggle::Auto;
@@ -383,9 +393,12 @@ int run(const Options& o) {
     if (presenter) presenter->attach(&ctx, o.present_mode);
 
     const bool readback = !o.dump.empty() || !o.dump_raw.empty();
-    FramePipeline pipe(ctx, W, H, readback, sink != nullptr);
-
     const auto& di = ctx.info();
+    const bool direct = o.direct_upload;
+    if (direct && !ctx.hasHostVisibleDeviceLocal())
+        std::cerr << "[upload] note: no device-local host-visible memory; the GPU will read system memory\n";
+    FramePipeline pipe(ctx, W, H, readback, sink != nullptr, direct);
+
     const std::string window_title = o.unsafe_debug ? "ObscuraRT [UNSAFE DEBUG]" : "ObscuraRT";
     log << "ObscuraRT " << OBSCURA_VERSION << " (" << OBSCURA_GIT_REV << ")\n"
         << "  device   : " << di.name << " (" << di.type << ", driver " << di.driver << ", Vulkan "
@@ -396,6 +409,7 @@ int run(const Options& o) {
         << (o.hold ? " (hold " + std::to_string(o.hold) + " frames)" : "")
         << (pace_ns ? " (paced to " + std::to_string(o.fps) + " fps)" : "")
         << (o.on_detector_error == OnDetectorError::Full ? "" : " (exit on detector error)") << "\n"
+        << "  upload   : " << (direct ? "direct (GPU reads host-visible memory, no copy)" : "staging copy") << "\n"
         << "  anonymize: " << modeName(o.anon.mode) << ", block " << o.anon.block << "\n"
         << "  output   : " << (presenter ? std::string("window, present mode ") + presenter->presentModeName()
                                          : std::string("headless"))
@@ -432,6 +446,7 @@ int run(const Options& o) {
             << " | on_error " << (o.on_detector_error == OnDetectorError::Full ? "full" : "exit") << "\n"
             << "# pacing_fps: " << (pace_ns ? std::to_string(o.fps) : std::string("none")) << "\n"
             << "# anonymize: " << modeName(o.anon.mode) << " | block " << o.anon.block << "\n"
+            << "# upload: " << (direct ? "direct" : "copy") << "\n"
             << "# output: " << (presenter ? std::string("window ") + presenter->presentModeName() : "headless")
             << (readback ? " + readback" : "") << (sink ? " + sink" : "") << "\n"
             << "# warmup_frames: " << o.warmup << "\n"

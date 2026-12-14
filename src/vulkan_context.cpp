@@ -283,6 +283,14 @@ VulkanContext::~VulkanContext() {
     if (instance_) vkDestroyInstance(instance_, nullptr);
 }
 
+bool VulkanContext::hasHostVisibleDeviceLocal() const {
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < mem_props_.memoryTypeCount; ++i)
+        if ((mem_props_.memoryTypes[i].propertyFlags & want) == want) return true;
+    return false;
+}
+
 uint32_t VulkanContext::findMemoryType(uint32_t bits, VkMemoryPropertyFlags required,
                                        VkMemoryPropertyFlags preferred) const {
     for (int pass = 0; pass < 2; ++pass) {
@@ -294,7 +302,7 @@ uint32_t VulkanContext::findMemoryType(uint32_t bits, VkMemoryPropertyFlags requ
 }
 
 Buffer VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible,
-                                   bool prefer_cached) const {
+                                   bool prefer_cached, bool prefer_device_local) const {
     Buffer b;
     b.size = size;
     VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -308,6 +316,7 @@ Buffer VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, 
         ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
         : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     VkMemoryPropertyFlags preferred = prefer_cached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0;
+    if (host_visible && prefer_device_local) preferred |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     ai.memoryTypeIndex = findMemoryType(req.memoryTypeBits, required, preferred);

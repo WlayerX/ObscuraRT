@@ -21,6 +21,9 @@
 ### Evaluation
 - **`obscura_eval`**: runs any detector (and `--pad`) on JPEG images with WIDER FACE style labels. Per face height it reports the share of faces fully hidden (≥ 95 % covered by the union of hidden boxes), mean coverage and IoU ≥ 0.5 recall, plus how much of the image is hidden outside faces, so `score` and `--pad` can be tuned for privacy rather than for detection IoU.
 
+### Performance
+- **`--direct-upload on`**: the convert pass reads the frame straight from host-visible memory and the upload copy is skipped (for integrated GPUs). Tested against the CPU reference; off by default until measured on an iGPU (on lavapipe it is a wash).
+
 ### Long runs
 - The CSV is streamed as frames complete instead of being written at exit, and the exit summary uses a fixed-size random sample (exact up to 131 072 frames), so memory no longer grows with the run. 200 000 frames: peak RSS 101 MB, against 91 MB for 2 000.
 

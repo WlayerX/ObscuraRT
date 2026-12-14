@@ -94,7 +94,10 @@ public:
     bool ownsDevice() const { return owns_device_; }
 
     Buffer createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_visible,
-                        bool prefer_cached = false) const;
+                        bool prefer_cached = false, bool prefer_device_local = false) const;
+    /// True if some memory type is device-local, host-visible and host-coherent at once
+    /// (unified memory: iGPUs, the Pi, CPU drivers, and dGPUs with resizable BAR).
+    bool hasHostVisibleDeviceLocal() const;
     void destroyBuffer(Buffer& b) const;
 
     Image createImage(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage) const;

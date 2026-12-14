@@ -54,8 +54,8 @@ void check(const char* name, bool ok, const std::string& detail = "") {
 /// Runs one frame through the GPU pipeline and returns {raw, out} read back.
 std::pair<std::vector<uint8_t>, std::vector<uint8_t>> runGpu(const VulkanContext& ctx, const std::vector<uint8_t>& yuyv,
                                                               uint32_t w, uint32_t h, const std::vector<Box>& boxes,
-                                                              const AnonParams& p) {
-    FramePipeline pipe(ctx, w, h, true);
+                                                              const AnonParams& p, bool direct = false) {
+    FramePipeline pipe(ctx, w, h, true, false, direct);
     pipe.acquireSlot(0);
     std::memcpy(pipe.staging(0), yuyv.data(), yuyv.size());
     pipe.record(0, 0, boxes, p);
@@ -69,13 +69,13 @@ std::pair<std::vector<uint8_t>, std::vector<uint8_t>> runGpu(const VulkanContext
 }
 
 void testCase(const VulkanContext& ctx, const char* name, uint32_t w, uint32_t h, std::vector<Box> boxes,
-              AnonParams p, uint32_t seed) {
+              AnonParams p, uint32_t seed, bool direct = false) {
     std::mt19937 rng(seed);
     std::vector<uint8_t> yuyv(size_t(w) * h * 2);
     for (auto& b : yuyv) b = uint8_t(rng());
     padAndClip(boxes, 0, w, h);
 
-    auto [raw, out] = runGpu(ctx, yuyv, w, h, boxes, p);
+    auto [raw, out] = runGpu(ctx, yuyv, w, h, boxes, p, direct);
     std::vector<uint8_t> ref_raw, ref_out;
     cpuYuyvToRgba(yuyv.data(), w, h, ref_raw);
     // Anonymize the GPU's own converted frame so the two checks are independent.
@@ -328,6 +328,18 @@ int main(int argc, char** argv) {
         }
 
         testYunetDecode();
+
+        // Direct upload (unified memory): same results without the staging copy.
+        {
+            AnonParams pix;
+            AnonParams fill;
+            fill.mode = AnonMode::Fill;
+            testCase(ctx, "[direct upload] boxes pixelate 16px", 200, 120, {{13, 7, 77, 59}, {150, 90, 260, 200}}, pix, 21,
+                     true);
+            testCase(ctx, "[direct upload] fill", 160, 90, {{-20, -10, 40, 30}}, fill, 22, true);
+            if (!ctx.hasHostVisibleDeviceLocal())
+                std::printf("note  no device-local host-visible memory: direct upload ran from system memory\n");
+        }
 
         // Static boxes entirely outside the frame are a configuration error, not "hide nothing".
         {

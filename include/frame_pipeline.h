@@ -30,7 +30,7 @@ struct AnonParams {
 /// These are durations, not points on a shared CPU/GPU time axis.
 struct GpuTimings {
     bool valid = false;
-    double upload_ms = 0;     // staging buffer -> device-local buffer copy
+    double upload_ms = 0;     // staging buffer -> device-local buffer copy (about 0 with direct upload)
     double convert_ms = 0;    // YUYV -> RGBA compute (writes raw and output image)
     double anonymize_ms = 0;  // anonymize compute (only blocks touching a box)
     double output_ms = 0;     // output encode (--output), blit to swapchain and/or readback
@@ -57,8 +57,11 @@ public:
     /// `readback`: copy raw and anonymized RGBA to host memory (debug dumps).
     /// `encode_output`: convert the anonymized image to YUYV in host memory every frame
     /// (for --output); only the anonymized image is ever encoded.
+    /// `direct_upload`: the convert pass reads the frame straight from the host-visible
+    /// staging buffer (placed in device-local memory if possible) and the upload copy is
+    /// skipped. Meant for unified-memory devices (iGPU, Pi, CPU drivers).
     FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback,
-                  bool encode_output = false);
+                  bool encode_output = false, bool direct_upload = false);
     ~FramePipeline();
     FramePipeline(const FramePipeline&) = delete;
     FramePipeline& operator=(const FramePipeline&) = delete;
@@ -94,6 +97,7 @@ public:
     /// acquireSlot() of that slot; only when constructed with encode_output = true).
     const uint8_t* encodedOutput(uint32_t slot) const { return static_cast<const uint8_t*>(slots_[slot].encoded.mapped); }
     bool encodesOutput() const { return encode_enabled_; }
+    bool directUpload() const { return direct_upload_; }
 
     void waitIdle();
     bool timestampsSupported() const { return timestamps_; }
@@ -102,8 +106,8 @@ public:
 
 private:
     struct Slot {
-        Buffer staging;       // host-visible YUYV
-        Buffer yuyv;          // device-local YUYV
+        Buffer staging;       // host-visible YUYV (read by the convert pass directly with direct upload)
+        Buffer yuyv;          // device-local YUYV (not used with direct upload)
         Buffer boxes;         // host-visible ivec4[kMaxBoxes]
         Image rgba;           // converted frame (raw)
         Image out;            // anonymized frame
@@ -124,6 +128,7 @@ private:
     uint32_t width_, height_;
     bool readback_enabled_;
     bool encode_enabled_;
+    bool direct_upload_;
     bool timestamps_ = false;
     std::array<Slot, kFramesInFlight> slots_{};
 
