@@ -15,7 +15,7 @@ out="$root/bench/results/$name"
 "$root/tools/device_report.sh" "$out"
 
 for res in 1280x720 1920x1080; do
-  for mode in pixelate fill; do
+  for mode in pixelate blur fill; do
     tag="${res}-${mode}-full"
     "$bin" --headless --quiet --input test --res "$res" --detector full --mode "$mode" \
            --frames 1100 --warmup 100 --csv "$out/$tag.csv" "$@" > "$out/$tag.log"
@@ -23,6 +23,10 @@ for res in 1280x720 1920x1080; do
     "$bin" --headless --quiet --input test --res "$res" --detector pattern --mode "$mode" \
            --frames 1100 --warmup 100 --csv "$out/$tag.csv" "$@" > "$out/$tag.log"
   done
+  # The --output encode pass (anonymized RGBA -> YUYV) and the sink write.
+  tag="${res}-pixelate-regions-output"
+  "$bin" --headless --quiet --input test --res "$res" --detector pattern --mode pixelate \
+         --frames 1100 --warmup 100 --output file:/dev/null --csv "$out/$tag.csv" "$@" > "$out/$tag.log"
 done
 
 python3 "$root/tools/summarize.py" "$out"/*.csv | tee "$out/summary.md"
