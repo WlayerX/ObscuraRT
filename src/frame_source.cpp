@@ -93,26 +93,41 @@ bool TestPatternSource::next(FrameRef& out) {
 
 // ---------------------------------------------------------------- raw file
 
-FileSource::FileSource(const std::string& path, uint32_t w, uint32_t h, bool loop) : path_(path), loop_(loop) {
+FileSource::FileSource(const std::string& path, uint32_t w, uint32_t h, bool loop, RawLayout layout)
+    : path_(path), layout_(layout), loop_(loop) {
     width_ = w;
     height_ = h;
+    if (layout != RawLayout::Yuyv && (h & 1u)) throw std::runtime_error("4:2:0 input needs an even height");
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) throw std::runtime_error("cannot open " + path);
     const size_t bytes = size_t(f.tellg());
-    const size_t frame = size_t(w) * h * 2;
-    frames_ = bytes / frame;
-    if (frames_ == 0) throw std::runtime_error(path + " is smaller than one " + std::to_string(w) + "x" +
-                                               std::to_string(h) + " YUYV frame (check --res)");
-    if (bytes % frame)
+    const uint32_t stride = layout == RawLayout::Yuyv ? w * 2 : w;
+    const size_t in_frame = rawFrameBytes(layout, w, h, stride), frame = size_t(w) * h * 2;
+    const char* name = layout == RawLayout::Nv12 ? "NV12" : layout == RawLayout::Yu12 ? "YU12" : "YUYV";
+    frames_ = bytes / in_frame;
+    if (frames_ == 0)
+        throw std::runtime_error(path + " is smaller than one " + std::to_string(w) + "x" + std::to_string(h) + " " +
+                                 name + " frame (check --res and --pixfmt)");
+    if (bytes % in_frame)
         std::cerr << "[input] warning: " << path << " size is not a multiple of the frame size; trailing bytes ignored\n";
     data_.resize(frames_ * frame);
     f.seekg(0);
-    f.read(reinterpret_cast<char*>(data_.data()), std::streamsize(data_.size()));
+    if (layout == RawLayout::Yuyv) {
+        f.read(reinterpret_cast<char*>(data_.data()), std::streamsize(data_.size()));
+    } else {
+        std::vector<uint8_t> raw(in_frame);
+        for (size_t i = 0; i < frames_; ++i) {
+            f.read(reinterpret_cast<char*>(raw.data()), std::streamsize(raw.size()));
+            rawToYuyv(layout, raw.data(), w, h, stride, data_.data() + i * frame);
+        }
+    }
+    if (!f) throw std::runtime_error("reading " + path + " failed");
 }
 
 std::string FileSource::describe() const {
     std::ostringstream s;
-    s << "raw YUYV file " << path_ << " (" << frames_ << " frames, " << width_ << "x" << height_
+    s << "raw " << (layout_ == RawLayout::Nv12 ? "NV12" : layout_ == RawLayout::Yu12 ? "YU12" : "YUYV") << " file "
+      << path_ << " (" << frames_ << " frames, " << width_ << "x" << height_
       << (loop_ ? ", looping" : "") << ")";
     return s.str();
 }
@@ -559,7 +574,11 @@ std::string ThreadedSource::describe() const {
 std::unique_ptr<FrameSource> makeSource(const std::string& spec, uint32_t w, uint32_t h, uint32_t fps, bool loop,
                                         PixFmt pixfmt) {
     if (spec == "test") return std::make_unique<TestPatternSource>(w, h);
-    if (spec.rfind("file:", 0) == 0) return std::make_unique<FileSource>(spec.substr(5), w, h, loop);
+    if (spec.rfind("file:", 0) == 0) {
+        if (pixfmt == PixFmt::Mjpeg) throw std::runtime_error("--pixfmt mjpeg is for cameras; files are raw frames");
+        const RawLayout l = pixfmt == PixFmt::Nv12 ? RawLayout::Nv12 : pixfmt == PixFmt::Yu12 ? RawLayout::Yu12 : RawLayout::Yuyv;
+        return std::make_unique<FileSource>(spec.substr(5), w, h, loop, l);
+    }
     if (spec.rfind("v4l2:", 0) == 0) return std::make_unique<V4l2Source>(spec.substr(5), w, h, fps, pixfmt);
     if (spec.rfind("/dev/video", 0) == 0) return std::make_unique<V4l2Source>(spec, w, h, fps, pixfmt);
     throw std::runtime_error("unknown --input '" + spec + "' (use test, file:PATH or v4l2:/dev/videoN)");

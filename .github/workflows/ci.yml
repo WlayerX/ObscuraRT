@@ -53,6 +53,24 @@ jobs:
       - name: Summarize CSV
         run: python3 tools/summarize.py smoke.csv
 
+      - name: NV12 file input gives the same output as the same frames in YUYV
+        run: |
+          python3 - <<'PY'
+          w, h = 64, 32
+          nv, yu = bytearray(), bytearray()
+          for f in range(3):
+              Y = [(16 + x * 3 + y + f) % 235 for y in range(h) for x in range(w)]
+              nv += bytes(Y) + bytes([90, 200] * (w // 2) * (h // 2))
+              for y in range(h):
+                  for x in range(0, w, 2):
+                      yu += bytes([Y[y * w + x], 90, Y[y * w + x + 1], 200])
+          open('t.nv12', 'wb').write(nv)
+          open('t.yuyv', 'wb').write(yu)
+          PY
+          ./build/obscura_rt --headless --no-loop --frames 3 --res 64x32 --input file:t.nv12 --pixfmt nv12 --detector static:8,8,16,16 --output file:a.yuyv --quiet
+          ./build/obscura_rt --headless --no-loop --frames 3 --res 64x32 --input file:t.yuyv --detector static:8,8,16,16 --output file:b.yuyv --quiet
+          cmp a.yuyv b.yuyv
+
       - name: Config file, event log and .deb package
         run: |
           printf 'input test\nres 320x180\nframes 20\nheadless\nevent-log ev.jsonl\n' > ci.conf

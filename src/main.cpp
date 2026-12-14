@@ -106,6 +106,7 @@ void usage() {
         "  --res WxH           capture / frame size (width must be even)          [1280x720]\n"
         "  --fps N             camera: ask for N fps; file/test: replay at N fps\n"
         "  --pixfmt F          camera format: auto | yuyv | mjpeg | nv12 | yu12    [auto]\n"
+        "                      (file input: yuyv, nv12 or yu12 raw frames)\n"
         "                      auto: YUYV if the camera offers the size, else MJPEG\n"
         "  --no-loop           stop at the end of a file instead of looping\n"
         "  --reconnect S       camera: when frames stop, reopen it for up to S s (0 = stop)  [10]\n"

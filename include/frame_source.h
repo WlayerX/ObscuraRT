@@ -70,7 +70,9 @@ private:
 /// part of the measurement. Loops when `loop` is set.
 class FileSource : public FrameSource {
 public:
-    FileSource(const std::string& path, uint32_t w, uint32_t h, bool loop);
+    /// Raw frames back to back, YUYV (default), NV12 or YU12 without row padding; other
+    /// layouts are converted to YUYV once, when the file is loaded.
+    FileSource(const std::string& path, uint32_t w, uint32_t h, bool loop, RawLayout layout = RawLayout::Yuyv);
     bool next(FrameRef& out) override;
     std::string describe() const override;
 
@@ -78,6 +80,7 @@ private:
     std::string path_;
     std::vector<uint8_t> data_;
     size_t frames_ = 0;
+    RawLayout layout_ = RawLayout::Yuyv;
     bool loop_;
     uint64_t index_ = 0;
 };
