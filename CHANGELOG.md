@@ -21,6 +21,7 @@
 - **`packaging/`**: a hardened systemd unit (`DynamicUser`, only `video4linux` and `drm` devices, no network, read-only system) and a commented example config for camera → v4l2loopback.
 
 ### Anonymization
+- **Combined detectors** (`--detector yunet+static:x,y,w,h`): the union of what each part hides, e.g. faces plus fixed privacy zones; every part is validated at start, `none` cannot be combined, and a failing part hides the whole frame. Works in `obscura_eval` too.
 - **`--mode blur`**: block averages on the image-aligned grid, bilinearly interpolated inside the boxes (two passes: `anonymize.comp` stores the averages of the blocks in and around the boxes, `anonymize_blur.comp` interpolates). It keeps exactly the information pixelation with the same block keeps (a self-test reorders pixels inside every block and checks the output does not change); blocks below 4 px are raised to 4, and below 8 px still need `--unsafe-debug`. The M key cycles pixelate → fill → blur.
 
 ### Fixes

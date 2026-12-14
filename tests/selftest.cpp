@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -400,6 +401,24 @@ int main(int argc, char** argv) {
                 ok = false;
             }
             check("static boxes outside the frame are rejected at start", ok);
+        }
+
+        // Combined detectors: union of the parts, each part validated, "none" refused.
+        {
+            auto d = makeDetector("static:1,2,3,4+static:10,10,5,5;20,20,5,5");
+            std::vector<Box> out;
+            FrameInfo f{0, 64, 48, nullptr, nullptr};
+            d->detect(f, out);
+            bool ok = d->name() == "static(1)+static(2)" && out.size() == 3 && out[0].x1 == 4 && out[2].x0 == 20;
+            auto throws = [](const std::function<void()>& fn) {
+                try { fn(); } catch (const std::exception&) { return true; }
+                return false;
+            };
+            ok = ok && throws([] { makeDetector("full+none"); }) && throws([] { makeDetector("full++static:1,1,1,1"); }) &&
+                 throws([] { makeDetector("static:1,1,1,1+"); }) &&
+                 throws([] { makeDetector("full+static:900,900,5,5")->validate(64, 48, false); }) &&
+                 throws([] { makeDetector("static:1,1,1,1+pattern")->validate(64, 48, false); });
+            check("combined detectors: union, validation, 'none' refused", ok);
         }
 
         // A failing detector hides the whole frame (fail closed) and leaves the hold alone.

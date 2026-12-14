@@ -57,9 +57,61 @@ private:
     std::vector<Box> boxes_;
 };
 
+/// "a+b": the union of what each part hides, e.g. faces plus fixed privacy zones.
+/// A part that throws fails the whole frame (and so hides it), like a single detector.
+class CombinedDetector : public Detector {
+public:
+    explicit CombinedDetector(std::vector<std::unique_ptr<Detector>> parts) : parts_(std::move(parts)) {}
+    std::string name() const override {
+        std::string n;
+        for (const auto& p : parts_) n += (n.empty() ? "" : "+") + p->name();
+        return n;
+    }
+    void detect(const FrameInfo& frame, std::vector<Box>& out) override {
+        out.clear();
+        timings_ = {};
+        std::vector<Box> part;
+        for (auto& p : parts_) {
+            part.clear();
+            p->detect(frame, part);
+            out.insert(out.end(), part.begin(), part.end());
+            const DetectTimings t = p->lastTimings();
+            auto add = [](double& sum, double v) {
+                if (v >= 0) sum = (sum < 0 ? 0 : sum) + v;
+            };
+            add(timings_.pre_ms, t.pre_ms);
+            add(timings_.infer_ms, t.infer_ms);
+            add(timings_.post_ms, t.post_ms);
+        }
+    }
+    DetectTimings lastTimings() const override { return timings_; }
+    void validate(uint32_t w, uint32_t h, bool gt) const override {
+        for (const auto& p : parts_) p->validate(w, h, gt);
+    }
+
+private:
+    std::vector<std::unique_ptr<Detector>> parts_;
+    DetectTimings timings_;
+};
+
 }  // namespace
 
 std::unique_ptr<Detector> makeDetector(const std::string& spec) {
+    if (spec.find('+') != std::string::npos) {
+        std::vector<std::unique_ptr<Detector>> parts;
+        size_t start = 0;
+        while (true) {
+            const size_t end = spec.find('+', start);
+            const std::string item = spec.substr(start, end == std::string::npos ? std::string::npos : end - start);
+            if (item.empty()) throw std::runtime_error("--detector '" + spec + "': empty part");
+            auto d = makeDetector(item);
+            if (d->hidesNothing()) throw std::runtime_error("--detector '" + spec + "': 'none' cannot be combined");
+            parts.push_back(std::move(d));
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        return std::make_unique<CombinedDetector>(std::move(parts));
+    }
     if (spec == "full") return std::make_unique<FullFrameDetector>();
     if (spec == "none") return std::make_unique<NoneDetector>();
     if (spec == "pattern") return std::make_unique<PatternOracle>();
@@ -82,7 +134,7 @@ std::unique_ptr<Detector> makeDetector(const std::string& spec) {
         if (boxes.empty()) throw std::runtime_error("static: needs at least one box");
         return std::make_unique<StaticDetector>(std::move(boxes));
     }
-    throw std::runtime_error("unknown --detector '" + spec + "' (use full, none, pattern, static:x,y,w,h or yunet)");
+    throw std::runtime_error("unknown --detector '" + spec + "' (use full, none, pattern, static:x,y,w,h or yunet, or join several with +)");
 }
 
 float iou(const Box& a, const Box& b) {

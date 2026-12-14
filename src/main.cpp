@@ -116,6 +116,7 @@ void usage() {
         "\n"
         "what to hide\n"
         "  --detector SPEC     full | none | pattern | static:x,y,w,h[;x,y,w,h...] | yunet[:opts]\n"
+        "                      or several joined with +, hiding the union (yunet+static:...)\n"
         "                      [pattern for --input test, otherwise full]\n"
         "                      'full' hides the whole frame, 'pattern' uses the test pattern's\n"
         "                      own subject rectangles, 'yunet' detects faces (ncnn; options\n"
