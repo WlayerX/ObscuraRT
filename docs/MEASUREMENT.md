@@ -15,7 +15,7 @@ The file starts with `#` metadata lines: version, git revision, UTC date, device
 | `detect_ms` | CPU | detector time, total (trivial for `full`/`static`/`pattern`) |
 | `det_pre_ms`, `det_infer_ms`, `det_post_ms` | CPU | ML detector breakdown: frame → model input (CPU), ncnn inference including upload/download when on the GPU, output decode + NMS. Empty for rule-based detectors. ncnn's GPU work is not in the `gpu_*` columns: it runs in ncnn's own command buffers. |
 | `record_submit_ms` | CPU | command recording, `vkAcquireNextImageKHR` (with a window) and `vkQueueSubmit`. With FIFO present this includes waiting for vsync. |
-| `capture_to_submit_ms` | CPU | `capture_ns` → `vkQueueSubmit` returned |
+| `capture_to_submit_ms` | CPU | `capture_ns` → `vkQueueSubmit` returned. With the capture thread (default for cameras) this includes the time a frame waited in its queue (at most 2 frames). |
 | `capture_to_present_submit_ms` | CPU | `capture_ns` → `vkQueuePresentKHR` returned. This means **queued for presentation, not shown on screen.** It is not called "end-to-end" and is empty in headless runs. |
 | `gpu_upload_ms` | GPU timestamps | staging → device-local buffer copy |
 | `gpu_convert_ms` | GPU | YUYV → RGBA compute pass (writes both the raw and the output image) |

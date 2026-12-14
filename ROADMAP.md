@@ -23,7 +23,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Raw YUYV file replay (`--input file:`) and recording (`--record`) for camera-independent benchmarks
 - [x] `--list-formats` for checking what a camera can deliver
 - [x] MJPEG input: CPU decode with libjpeg-turbo into YUYV, timed as `decode_ms`, picked automatically or with `--pixfmt`, round-trip self-test
-- [ ] MJPEG decode off the capture thread (1080p decode is about 10 ms inline)
+- [x] MJPEG decode off the main thread: capture + decode run on a capture thread (`--capture-thread`, on for cameras); speed-up still to be measured on a real camera
 
 ### Safety, output and robustness (Dec 2026)
 - [x] `--unsafe-debug` gate: side-by-side, raw dumps, raw recording, `--detector none`, pixelation below 8 px and the Space/S keys need it
@@ -34,7 +34,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Streamed CSV and fixed-memory summary for long runs
 - [x] CI: validation layers fail the self-test, ASan + UBSan job, ncnn + YuNet job; YuNet decode/NMS unit tests without ncnn
 - [x] Pinned downloads: pnnx archive SHA-256, ncnn tag → commit check
-- [ ] Camera reconnect after a USB drop (today the run ends after 3 s without frames)
+- [x] Camera reconnect after a USB drop (`--reconnect S`); still to be tried with a real unplug
 - [x] Replay pacing (`--fps` for file/test input)
 
 ### Performance pass (Dec 2026)

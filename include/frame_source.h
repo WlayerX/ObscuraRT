@@ -7,9 +7,15 @@
 #include "detector.h"
 #include "mjpeg.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace obscura {
@@ -32,6 +38,8 @@ public:
     virtual std::string describe() const = 0;
     /// Boxes the source knows to be "sensitive" (synthetic sources only).
     virtual const std::vector<Box>* groundTruth() const { return nullptr; }
+    /// True if groundTruth() will be available for every frame (known before the first one).
+    virtual bool hasGroundTruth() const { return groundTruth() != nullptr; }
     /// True for cameras (they pace themselves); file and test sources run as fast as asked.
     virtual bool live() const { return false; }
     uint32_t width() const { return width_; }
@@ -106,6 +114,72 @@ private:
     std::vector<uint8_t> decoded_;  // YUYV frame decoded from MJPEG
     uint64_t corrupt_ = 0;          // MJPEG frames dropped because they did not decode
     uint64_t index_ = 0;
+};
+
+/// Reopens a live source when it stops delivering frames (USB camera unplugged, driver
+/// reset): retries `factory` with backoff for up to `max_wait_s` seconds, then gives up.
+/// The new source must have the same frame size. Nothing is shown or sent while the
+/// camera is gone. Frame indices stay continuous.
+class ReconnectingSource : public FrameSource {
+public:
+    using Factory = std::function<std::unique_ptr<FrameSource>()>;
+    ReconnectingSource(Factory factory, uint32_t max_wait_s, const std::atomic<bool>* stop = nullptr);
+    bool next(FrameRef& out) override;
+    void release() override;
+    std::string describe() const override;
+    const std::vector<Box>* groundTruth() const override { return inner_ ? inner_->groundTruth() : nullptr; }
+    bool hasGroundTruth() const override { return has_truth_; }
+    bool live() const override { return true; }
+    uint64_t reconnects() const { return reconnects_; }
+
+private:
+    Factory factory_;
+    std::unique_ptr<FrameSource> inner_;
+    uint32_t max_wait_s_;
+    const std::atomic<bool>* stop_;
+    bool has_truth_ = false;
+    uint64_t reconnects_ = 0, index_ = 0;
+    std::string last_describe_;
+};
+
+/// Runs another source on its own thread, so capture (and MJPEG decode) of the next
+/// frame overlaps detection and GPU work of the current one. Frames are copied into a
+/// small pool. With `drop_old` (cameras) a slow consumer gets the newest frames and the
+/// oldest queued one is dropped; without it (files, test pattern) the producer waits,
+/// so every frame is processed. capture_ns is kept, so queueing time stays visible in
+/// capture -> submit.
+class ThreadedSource : public FrameSource {
+public:
+    ThreadedSource(std::unique_ptr<FrameSource> inner, bool drop_old, size_t queue_depth = 2);
+    ~ThreadedSource() override;
+    bool next(FrameRef& out) override;
+    std::string describe() const override;
+    const std::vector<Box>* groundTruth() const override;
+    bool hasGroundTruth() const override { return has_truth_; }
+    bool live() const override { return live_; }
+    uint64_t dropped() const;
+
+private:
+    struct Slot {
+        std::vector<uint8_t> data;
+        std::vector<Box> truth;
+        FrameRef ref;
+    };
+    void producer();
+
+    std::unique_ptr<FrameSource> inner_;
+    bool drop_old_, live_, has_truth_;
+    std::vector<Slot> slots_;
+    std::vector<size_t> free_;
+    std::vector<size_t> ready_;  // FIFO, oldest first
+    int held_ = -1;              // slot the consumer is reading
+    bool eof_ = false, stop_ = false;
+    uint64_t dropped_ = 0;
+    std::exception_ptr error_;
+    std::string describe_;
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread thread_;
 };
 
 /// Parses "test", "file:PATH", "v4l2:/dev/videoN" (or a bare /dev/videoN).

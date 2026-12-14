@@ -346,6 +346,182 @@ void V4l2Source::listFormats(const std::string& device) {
     close(fd);
 }
 
+// ---------------------------------------------------------------- reconnect
+
+ReconnectingSource::ReconnectingSource(Factory factory, uint32_t max_wait_s, const std::atomic<bool>* stop)
+    : factory_(std::move(factory)), max_wait_s_(max_wait_s), stop_(stop) {
+    inner_ = factory_();  // the first open must succeed: a wrong device is a configuration error
+    width_ = inner_->width();
+    height_ = inner_->height();
+    has_truth_ = inner_->hasGroundTruth();
+    last_describe_ = inner_->describe();
+}
+
+void ReconnectingSource::release() {
+    if (inner_) inner_->release();
+}
+
+std::string ReconnectingSource::describe() const {
+    std::string s = inner_ ? inner_->describe() : last_describe_ + " (disconnected)";
+    if (max_wait_s_) s += ", reconnect within " + std::to_string(max_wait_s_) + " s";
+    if (reconnects_) s += ", reconnected " + std::to_string(reconnects_) + "x";
+    return s;
+}
+
+bool ReconnectingSource::next(FrameRef& out) {
+    auto stopping = [&] { return stop_ && stop_->load(); };
+    for (;;) {
+        if (inner_ && inner_->next(out)) {
+            out.index = index_++;
+            return true;
+        }
+        if (stopping() || max_wait_s_ == 0) return false;
+        if (inner_) {
+            last_describe_ = inner_->describe();
+            inner_.reset();  // closes the device
+            std::cerr << "[input] source lost; trying to reopen for up to " << max_wait_s_ << " s\n";
+        }
+        const uint64_t deadline = monotonicNs() + uint64_t(max_wait_s_) * 1000000000ull;
+        uint64_t backoff_ms = 250;
+        std::string last_error;
+        while (!inner_ && !stopping() && monotonicNs() < deadline) {
+            try {
+                auto s = factory_();
+                if (s->width() != width_ || s->height() != height_)
+                    throw std::runtime_error("reopened at " + std::to_string(s->width()) + "x" +
+                                             std::to_string(s->height()) + ", expected " + std::to_string(width_) +
+                                             "x" + std::to_string(height_));
+                inner_ = std::move(s);
+                ++reconnects_;
+                std::cerr << "[input] reconnected (" << reconnects_ << ")\n";
+            } catch (const std::exception& e) {
+                last_error = e.what();
+                for (uint64_t waited = 0; waited < backoff_ms && !stopping(); waited += 50) usleep(50000);
+                backoff_ms = std::min<uint64_t>(backoff_ms * 2, 4000);
+            }
+        }
+        if (!inner_) {
+            if (!stopping())
+                std::cerr << "[input] gave up after " << max_wait_s_ << " s"
+                          << (last_error.empty() ? "" : ": " + last_error) << "\n";
+            return false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- capture thread
+
+ThreadedSource::ThreadedSource(std::unique_ptr<FrameSource> inner, bool drop_old, size_t queue_depth)
+    : inner_(std::move(inner)), drop_old_(drop_old) {
+    width_ = inner_->width();
+    height_ = inner_->height();
+    live_ = inner_->live();
+    has_truth_ = inner_->hasGroundTruth();
+    describe_ = inner_->describe();
+    slots_.resize(std::max<size_t>(queue_depth, 1) + 1);  // + the one the consumer holds
+    for (size_t i = 0; i < slots_.size(); ++i) {
+        slots_[i].data.resize(size_t(width_) * height_ * 2);
+        free_.push_back(i);
+    }
+    thread_ = std::thread([this] { producer(); });
+}
+
+ThreadedSource::~ThreadedSource() {
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+}
+
+void ThreadedSource::producer() {
+    try {
+        for (;;) {
+            size_t slot;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [&] { return stop_ || !free_.empty() || (drop_old_ && !ready_.empty()); });
+                if (stop_) return;
+                if (!free_.empty()) {
+                    slot = free_.back();
+                    free_.pop_back();
+                } else {  // camera: overwrite the oldest queued frame, keep the newest
+                    slot = ready_.front();
+                    ready_.erase(ready_.begin());
+                    ++dropped_;
+                }
+            }
+            FrameRef f;
+            const bool ok = inner_->next(f);  // blocks on the device; no lock held
+            if (ok) {
+                Slot& s = slots_[slot];
+                std::memcpy(s.data.data(), f.data, s.data.size());
+                if (const auto* t = inner_->groundTruth()) s.truth = *t;
+                s.ref = f;
+                s.ref.data = s.data.data();
+                s.ref.size = s.data.size();
+                inner_->release();
+            }
+            std::string d = inner_->describe();
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                describe_ = std::move(d);
+                if (!ok) {
+                    free_.push_back(slot);
+                    eof_ = true;
+                } else {
+                    ready_.push_back(slot);
+                }
+            }
+            cv_.notify_all();
+            if (!ok) return;
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            error_ = std::current_exception();
+            eof_ = true;
+        }
+        cv_.notify_all();
+    }
+}
+
+bool ThreadedSource::next(FrameRef& out) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (held_ >= 0) {
+        free_.push_back(size_t(held_));
+        held_ = -1;
+        cv_.notify_all();
+    }
+    cv_.wait(lock, [&] { return !ready_.empty() || eof_; });
+    if (ready_.empty()) {
+        if (error_) std::rethrow_exception(error_);
+        return false;
+    }
+    held_ = int(ready_.front());
+    ready_.erase(ready_.begin());
+    out = slots_[size_t(held_)].ref;
+    return true;
+}
+
+const std::vector<Box>* ThreadedSource::groundTruth() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return has_truth_ && held_ >= 0 ? &slots_[size_t(held_)].truth : nullptr;
+}
+
+uint64_t ThreadedSource::dropped() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return dropped_;
+}
+
+std::string ThreadedSource::describe() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::string s = describe_ + " [capture thread";
+    if (drop_old_) s += ", " + std::to_string(dropped_) + " dropped";
+    return s + "]";
+}
+
 // ---------------------------------------------------------------- factory
 
 std::unique_ptr<FrameSource> makeSource(const std::string& spec, uint32_t w, uint32_t h, uint32_t fps, bool loop,

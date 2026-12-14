@@ -12,6 +12,8 @@
 #include "vulkan_context.h"
 #include "yunet_decode.h"
 
+#include <unistd.h>
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -361,6 +363,80 @@ int main(int argc, char** argv) {
                  out[0].x0 == 0 && out[0].y0 == 0 && out[0].x1 == 64 && out[0].y1 == 48;
             ok = ok && detectOrHideAll(flaky, f, hold, out, err) && out.size() == 1 && out[0].x1 == 20;
             check("detector error hides the whole frame, then recovers", ok);
+        }
+
+        // ReconnectingSource: a source that dies is reopened (after failed attempts), frame
+        // indices stay continuous, a size change is refused, and it gives up after max wait.
+        {
+            struct Fake : FrameSource {
+                int left;
+                std::vector<uint8_t> buf;
+                Fake(uint32_t w, uint32_t h, int frames) : left(frames), buf(size_t(w) * h * 2, 7) {
+                    width_ = w;
+                    height_ = h;
+                }
+                bool next(FrameRef& f) override {
+                    if (left-- <= 0) return false;
+                    f.data = buf.data();
+                    f.size = buf.size();
+                    return true;
+                }
+                std::string describe() const override { return "fake"; }
+                bool live() const override { return true; }
+            };
+            int opens = 0;
+            ReconnectingSource rs(
+                [&]() -> std::unique_ptr<FrameSource> {
+                    ++opens;
+                    if (opens == 2 || opens == 3) throw std::runtime_error("not back yet");
+                    return std::make_unique<Fake>(64, 48, 3);
+                },
+                5);
+            FrameRef f;
+            uint64_t n = 0;
+            bool ok = true;
+            for (int i = 0; i < 6; ++i) ok &= rs.next(f) && f.index == n++;
+            ok &= rs.reconnects() == 1 && opens == 4;
+            check("reconnecting source reopens after failures with continuous frame indices", ok);
+
+            int opens2 = 0;
+            ReconnectingSource bad(
+                [&]() -> std::unique_ptr<FrameSource> {
+                    return std::make_unique<Fake>(++opens2 == 1 ? 64 : 32, 48, 1);
+                },
+                1);
+            ok = bad.next(f) && !bad.next(f);  // reopened at another size for 1 s: give up
+            check("reconnecting source refuses a different frame size and gives up", ok);
+        }
+
+        // ThreadedSource: without dropping, every frame arrives in order with its own pixels
+        // and ground truth; with dropping and a slow consumer, the newest frames win.
+        {
+            auto ts = std::make_unique<ThreadedSource>(std::make_unique<TestPatternSource>(64, 48), false);
+            TestPatternSource ref(64, 48);
+            FrameRef a, b;
+            bool ok = ts->hasGroundTruth();
+            for (int i = 0; i < 40 && ok; ++i) {
+                ok &= ts->next(a) && ref.next(b) && a.index == b.index &&
+                      std::memcmp(a.data, b.data, a.size) == 0 && ts->groundTruth() &&
+                      ts->groundTruth()->size() == ref.groundTruth()->size() &&
+                      ts->groundTruth()->at(0).x0 == ref.groundTruth()->at(0).x0;
+            }
+            ts.reset();  // joins the producer while it is blocked on a full queue
+            check("capture thread keeps every frame, in order, with its ground truth", ok);
+
+            ThreadedSource drop(std::make_unique<TestPatternSource>(64, 48), true, 2);
+            FrameRef f;
+            uint64_t last = 0;
+            ok = drop.next(f);
+            for (int i = 0; i < 5 && ok; ++i) {
+                usleep(20000);  // slow consumer
+                ok &= drop.next(f) && f.index > last;
+                last = f.index;
+            }
+            ok &= drop.dropped() > 0;
+            check("capture thread drops the oldest frames for a slow consumer", ok,
+                  std::to_string(drop.dropped()) + " dropped");
         }
 
         // Reservoir: exact below capacity, bounded memory and a fair sample above it.

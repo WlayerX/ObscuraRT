@@ -11,6 +11,10 @@
 ### Output
 - **`--output SPEC`** sends every anonymized frame on: `file:PATH` (raw YUYV), `file:-` (stdout, e.g. into ffmpeg; logs then go to stderr) or `v4l2:/dev/videoN` (a v4l2loopback virtual camera). A new compute pass (`shaders/rgba_to_yuyv.comp`) encodes the **anonymized** image to YUYV on the GPU; the raw image is never encoded. The frame is handed over as soon as its GPU work finishes (new `sink_ms` column). A reader that closes the pipe ends the run cleanly. The v4l2loopback path has not been tried on a device yet.
 
+### Cameras
+- **Reconnect** (`--reconnect S`, default 10 s): when a camera stops delivering frames, it is reopened with backoff; the frame size must stay the same. Nothing is shown or sent while it is gone.
+- **Capture thread** (`--capture-thread auto|on|off`, auto = cameras): capture and MJPEG decode overlap detection and GPU work. A slow pipeline drops the oldest queued camera frame. Files and the test pattern stay on the main thread by default, so benchmarks are unchanged.
+
 ### Long runs
 - The CSV is streamed as frames complete instead of being written at exit, and the exit summary uses a fixed-size random sample (exact up to 131 072 frames), so memory no longer grows with the run. 200 000 frames: peak RSS 101 MB, against 91 MB for 2 000.
 

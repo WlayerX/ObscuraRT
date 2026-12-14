@@ -60,6 +60,7 @@ constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
 constexpr uint32_t kMinSafeBlock = 8;
 
 enum class OnDetectorError { Full, Exit };
+enum class Toggle { Auto, On, Off };
 
 struct Options {
     std::string input = "test";
@@ -85,6 +86,8 @@ struct Options {
     std::string output;      // --output sink spec
     bool unsafe_debug = false;
     OnDetectorError on_detector_error = OnDetectorError::Full;
+    uint32_t reconnect_s = 10;   // cameras: reopen for up to N s after frames stop (0 = off)
+    Toggle capture_thread = Toggle::Auto;
 };
 
 void usage() {
@@ -100,6 +103,9 @@ void usage() {
         "  --pixfmt F          camera format: auto | yuyv | mjpeg                  [auto]\n"
         "                      auto: YUYV if the camera offers the size, else MJPEG\n"
         "  --no-loop           stop at the end of a file instead of looping\n"
+        "  --reconnect S       camera: when frames stop, reopen it for up to S s (0 = stop)  [10]\n"
+        "  --capture-thread T  auto | on | off: capture (and MJPEG decode) on its own thread,\n"
+        "                      overlapping detection and GPU work; auto = cameras only  [auto]\n"
         "  --record PATH       append every input frame to PATH (raw, NOT anonymized;\n"
         "                      needs --unsafe-debug)\n"
         "  --list-formats DEV  print the camera's pixel formats, sizes and frame rates\n"
@@ -186,6 +192,14 @@ std::optional<Options> parse(int argc, char** argv) {
         }
         else if (a == "--fps") o.fps = uint32_t(parseUint(a, val(), 0, 1000));
         else if (a == "--no-loop") o.loop = false;
+        else if (a == "--reconnect") o.reconnect_s = uint32_t(parseUint(a, val(), 0, 86400));
+        else if (a == "--capture-thread") {
+            std::string m = val();
+            if (m == "auto") o.capture_thread = Toggle::Auto;
+            else if (m == "on") o.capture_thread = Toggle::On;
+            else if (m == "off") o.capture_thread = Toggle::Off;
+            else throw std::runtime_error("bad --capture-thread (auto | on | off)");
+        }
         else if (a == "--pixfmt") {
             std::string f = val();
             if (f == "auto") o.pixfmt = PixFmt::Auto;
@@ -327,11 +341,19 @@ int run(const Options& o) {
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);  // a closed --output pipe ends the run cleanly (EPIPE)
 
-    auto source = makeSource(o.input, o.width, o.height, o.fps, o.loop, o.pixfmt);
+    std::unique_ptr<FrameSource> source = makeSource(o.input, o.width, o.height, o.fps, o.loop, o.pixfmt);
+    if (source->live() && o.reconnect_s > 0) {
+        source.reset();  // ReconnectingSource opens it again (and again after a drop)
+        source = std::make_unique<ReconnectingSource>(
+            [=] { return makeSource(o.input, o.width, o.height, o.fps, o.loop, o.pixfmt); }, o.reconnect_s, &g_stop);
+    }
+    const bool live = source->live();
+    if (o.capture_thread == Toggle::On || (o.capture_thread == Toggle::Auto && live))
+        source = std::make_unique<ThreadedSource>(std::move(source), /*drop_old=*/live);
     const uint32_t W = source->width(), H = source->height();
     if (W & 1u) throw std::runtime_error("source width must be even");
     auto detector = makeDetector(o.detector);
-    detector->validate(W, H, source->groundTruth() != nullptr);
+    detector->validate(W, H, source->hasGroundTruth());
     BoxHold hold(o.hold);
     const uint64_t pace_ns = (o.fps > 0 && !source->live()) ? 1000000000ull / o.fps : 0;
     uint64_t pace_start = 0;

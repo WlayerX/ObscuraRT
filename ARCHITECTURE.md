@@ -13,7 +13,7 @@
 | `shaders/anonymize_serial.comp` | same result, one invocation per block; used for blocks ≤ 8 px where it is faster |
 | `shaders/rgba_to_yuyv.comp` | `--output` only: the **anonymized** image → packed YUYV (BT.601 limited range) in a host-visible buffer; the raw image is never bound to it |
 | `include/frame_sink.h`, `src/frame_sink.cpp` | output sinks: raw YUYV file, stdout (`file:-`), V4L2 output device (v4l2loopback) via `VIDIOC_S_FMT` + `write()` |
-| `include/frame_source.h`, `src/frame_source.cpp` | `TestPatternSource` (synthetic, with ground-truth boxes), `FileSource` (raw YUYV in memory), `V4l2Source` (mmap streaming, driver timestamps; YUYV, or MJPEG decoded to YUYV) |
+| `include/frame_source.h`, `src/frame_source.cpp` | `TestPatternSource` (synthetic, with ground-truth boxes), `FileSource` (raw YUYV in memory), `V4l2Source` (mmap streaming, driver timestamps; YUYV, or MJPEG decoded to YUYV); wrappers `ReconnectingSource` (reopen a lost camera) and `ThreadedSource` (capture on its own thread, small frame pool, drop-oldest for cameras) |
 | `include/ncnn_device.h`, `src/ncnn_device.cpp` | the only file that includes ncnn (its `simplevk` types clash with `<vulkan/vulkan.h>`): opens ncnn's GPU, takes one compute queue, hands back opaque handles that `VulkanContext(ExternalDevice)` wraps without owning |
 | `src/yunet_detector.cpp` | `--detector yunet`: YuNet on ncnn. YUYV → letterboxed 640×640 BGR on the CPU, one ncnn command buffer for all outputs, then `yunetDecode`. Per-call timings go to `det_*_ms`. Includes ncnn, so no Vulkan headers |
 | `include/yunet_decode.h`, `src/yunet_decode.cpp` | YuNet anchor decode + greedy NMS + mapping to frame pixels, without ncnn, so it is unit-tested in every build |
