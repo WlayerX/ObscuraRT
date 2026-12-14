@@ -27,6 +27,7 @@
 
 ### Detection
 - **YuNet input is resized bilinearly** (OpenCV `INTER_LINEAR` pixel-centre convention) instead of nearest-neighbour: a 1280×720 → 640×360 downscale now averages 2×2 pixels instead of dropping three of four, so fine detail no longer aliases into the model input. +0.6 ms on the CPU (1.4 → 2.0 ms). `yunet:resize=nearest` keeps the old sampling; the live numbers in the README were measured with it. Not yet compared on labelled faces (`obscura_eval`). The preprocessing moved to `yunetPreprocess()` and is unit-tested without ncnn.
+- **`--hold` follows motion.** A held box used to stay where the face was last detected, so a face moving on was uncovered until the next detection. Now a held box widens each missed frame by the face's last measured speed (per axis, in both directions, since people stop and turn; a slower measurement only lowers it by a quarter per detection) and grows by `--hold-grow` % of its size (default 10). Test pattern, subjects moving 3–5 px/frame, detections only on every 4th frame, `--hold 3`: the least-covered subject was 95.6 % covered with speed alone and 100 % with speed + 10 % growth (self-test).
 - `yunet:` options are checked: `score` and `nms` must be numbers in [0, 1] (before, `score=abc` failed with a bare `stof`), unknown options are named in the error.
 
 ### Fixes

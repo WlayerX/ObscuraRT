@@ -40,6 +40,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] Unattended operation: `--config FILE`, JSON Lines `--event-log` (start/stop with settings, periodic status, detector errors, camera lost/reconnected; no pixels, no box positions), hardened systemd unit and example config in `packaging/`
 - [ ] Run the systemd unit for a few days on a real camera + v4l2loopback
 - [x] `cmake --install` rules and a .deb (CPack) with the unit and a conffile
+- [x] `--hold` boxes widen by the last measured speed and grow (`--hold-grow`), so a face that moves while the detector misses it stays covered
 - [x] Combined detectors (`yunet+static:…`): faces plus fixed privacy zones
 - [x] `--mode blur` (interpolated block averages: as private as pixelate with the same block), GPU vs CPU tested
 

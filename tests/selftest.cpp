@@ -703,6 +703,26 @@ int main(int argc, char** argv) {
             h2.apply(f);
             ok &= f.size() == 2;
             check("box hold matches moved boxes by IoU and holds unmatched ones", ok);
+
+            // A box moving 8 px/frame to the right, then lost: the held box follows the
+            // motion, still covers the last detected spot, and grows by 10 % per frame.
+            BoxHold h3(3, 0.1f);
+            for (int k = 0; k < 4; ++k) {
+                f = {Box{100 + 8 * k, 50, 140 + 8 * k, 90}};
+                h3.apply(f);
+            }
+            ok = f.size() == 1;  // last seen: x 124..164
+            f = {};
+            h3.apply(f);  // missed 1: predicted x 132..172, union 124..172, grown 2 px per side
+            ok &= f.size() == 1 && f[0].x0 <= 122 && f[0].x1 >= 174 && f[0].y0 <= 48 && f[0].y1 >= 92;
+            f = {};
+            h3.apply(f);  // missed 2: x up to 180 + 4
+            ok &= f.size() == 1 && f[0].x0 <= 120 && f[0].x1 >= 184;
+            f = {Box{148, 50, 188, 90}};  // found again where predicted: matched, no duplicate
+            h3.apply(f);
+            ok &= f.size() == 1;
+            check("box hold follows motion and grows while a box is lost", ok,
+                  f.empty() ? "" : std::to_string(f[0].x0) + ".." + std::to_string(f[0].x1));
             check("iou of identical / disjoint boxes", iou(a, a) == 1.0f && iou(a, Box{60, 60, 70, 70}) == 0.0f);
         }
 
@@ -717,6 +737,30 @@ int main(int argc, char** argv) {
                     ok &= b.x0 >= 0 && b.y0 >= 0 && b.x1 <= 320 && b.y1 <= 180 && (b.x0 % 2) == 0 && (b.x1 % 2) == 0;
             }
             check("test pattern subjects stay inside the frame on pixel-pair bounds", ok);
+        }
+
+        // Hold on moving subjects with a detector that only reports every 4th frame:
+        // how much of each subject is left uncovered in the frames in between.
+        {
+            auto worst = [](uint32_t hold_n, float grow) {
+                TestPatternSource src(640, 360);
+                BoxHold hold(hold_n, grow);
+                FrameRef fr;
+                double min_cov = 1.0;
+                for (int i = 0; i < 400; ++i) {
+                    src.next(fr);
+                    std::vector<Box> boxes;
+                    if (i % 4 == 0) boxes = *src.groundTruth();
+                    hold.apply(boxes);
+                    if (i < 8) continue;
+                    for (const Box& gt : *src.groundTruth()) min_cov = std::min(min_cov, coverage(gt, boxes));
+                }
+                return min_cov;
+            };
+            const double still = worst(3, 0.0f), grown = worst(3, 0.1f);
+            check("hold on moving subjects, 3 of 4 detections missing: >= 99 % covered with 10 % growth",
+                  grown >= 0.99, "worst coverage " + std::to_string(still) + " (no growth), " + std::to_string(grown) +
+                                     " (10 %/frame)");
         }
 
         // MJPEG: encode a test-pattern frame as a 4:2:2 JPEG, decode it back to YUYV.

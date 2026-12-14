@@ -5,6 +5,7 @@
 #include "detector.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 
@@ -147,24 +148,67 @@ float iou(const Box& a, const Box& b) {
     return uni > 0 ? float(double(inter) / double(uni)) : 0.0f;
 }
 
+Box BoxHold::predicted(const Held& h) const {
+    const float k = float(h.missed);
+    const float w = float(h.seen.x1 - h.seen.x0), hh = float(h.seen.y1 - h.seen.y0);
+    // The face can be anywhere it could reach at its last measured speed, in either
+    // direction (people stop and turn): the last box widened by |v| * k on each side,
+    // then grown.
+    const float dx = h.vx * k + 0.5f * grow_ * k * w;
+    const float dy = h.vy * k + 0.5f * grow_ * k * hh;
+    Box b = h.seen;
+    b.x0 = int32_t(std::floor(float(h.seen.x0) - dx));
+    b.y0 = int32_t(std::floor(float(h.seen.y0) - dy));
+    b.x1 = int32_t(std::ceil(float(h.seen.x1) + dx));
+    b.y1 = int32_t(std::ceil(float(h.seen.y1) + dy));
+    return b;
+}
+
 void BoxHold::apply(std::vector<Box>& boxes) {
     if (hold_ == 0) return;
     const size_t detected = boxes.size();
+    // Each detection takes the unmatched held box it overlaps most (IoU >= min_iou),
+    // compared with where that box is predicted to be now.
     std::vector<bool> matched(held_.size(), false);
-    for (const Box& b : boxes) {
-        for (size_t i = 0; i < held_.size(); ++i)
-            if (!matched[i] && iou(b, held_[i].box) >= min_iou_) {
-                matched[i] = true;
-                break;
-            }
-    }
     std::vector<Held> next;
+    next.reserve(held_.size() + detected);
+    for (size_t d = 0; d < detected; ++d) {
+        const Box& b = boxes[d];
+        int best = -1;
+        float best_iou = min_iou_;
+        for (size_t i = 0; i < held_.size(); ++i) {
+            if (matched[i]) continue;
+            Held now = held_[i];
+            ++now.missed;  // where it would be in this frame
+            const float o = std::max(iou(b, held_[i].seen), iou(b, predicted(now)));
+            if (o >= best_iou) {
+                best_iou = o;
+                best = int(i);
+            }
+        }
+        Held fresh{b, 0, 0.f, 0.f, false};
+        if (best >= 0) {
+            const Held& h = held_[size_t(best)];
+            matched[size_t(best)] = true;
+            const float steps = float(h.missed + 1);
+            const float w = float(b.x1 - b.x0), hh = float(b.y1 - b.y0);
+            const float mx = 0.5f * float((b.x0 + b.x1) - (h.seen.x0 + h.seen.x1)) / steps;
+            const float my = 0.5f * float((b.y0 + b.y1) - (h.seen.y0 + h.seen.y1)) / steps;
+            // Speed per axis. A bounce or a stop between two detections measures as slow,
+            // so an earlier, faster speed only decays (by a quarter per detection).
+            fresh.vx = std::min(h.moving ? std::max(std::abs(mx), 0.75f * h.vx) : std::abs(mx), w);
+            fresh.vy = std::min(h.moving ? std::max(std::abs(my), 0.75f * h.vy) : std::abs(my), hh);
+            fresh.moving = true;
+        }
+        next.push_back(fresh);
+    }
     for (size_t i = 0; i < held_.size(); ++i)
         if (!matched[i] && held_[i].missed + 1 <= hold_) {
-            next.push_back({held_[i].box, held_[i].missed + 1});
-            boxes.push_back(held_[i].box);  // still hidden although not detected this frame
+            Held h = held_[i];
+            ++h.missed;
+            boxes.push_back(predicted(h));  // still hidden although not detected this frame
+            next.push_back(h);
         }
-    for (size_t i = 0; i < detected; ++i) next.push_back({boxes[i], 0});  // fresh detections
     held_ = std::move(next);
 }
 

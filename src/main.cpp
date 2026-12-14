@@ -75,6 +75,7 @@ struct Options {
     std::string detector;  // default depends on input
     int32_t pad = 0;
     uint32_t hold = 0;
+    uint32_t hold_grow_pct = 10;
     AnonParams anon;
     bool side_by_side = false;
     std::string csv;
@@ -126,6 +127,8 @@ void usage() {
         "                      frame; 'full' hides that whole frame                [full]\n"
         "  --pad N             grow every box by N pixels (N >= 0)                 [0]\n"
         "  --hold N            keep a box N frames after the detector loses it     [0]\n"
+        "                      (it follows the box's last motion meanwhile)\n"
+        "  --hold-grow P       a held box grows by P % of its size per missed frame [10]\n"
         "  --mode M            pixelate | blur | fill                              [pixelate]\n"
         "                      blur = block averages smoothed (as private as pixelate)\n"
         "  --block N           pixelation block size in pixels, 8-256              [16]\n"
@@ -245,6 +248,7 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--detector") o.detector = val();
         else if (a == "--pad") o.pad = int32_t(parseUint(a, val(), 0, 4096));
         else if (a == "--hold") o.hold = uint32_t(parseUint(a, val(), 0, 1000));
+        else if (a == "--hold-grow") o.hold_grow_pct = uint32_t(parseUint(a, val(), 0, 100));
         else if (a == "--on-detector-error") {
             std::string m = val();
             if (m == "full") o.on_detector_error = OnDetectorError::Full;
@@ -411,7 +415,7 @@ int run(const Options& o) {
     if (W & 1u) throw std::runtime_error("source width must be even");
     auto detector = makeDetector(o.detector);
     detector->validate(W, H, source->hasGroundTruth());
-    BoxHold hold(o.hold);
+    BoxHold hold(o.hold, float(o.hold_grow_pct) / 100.0f);
     const uint64_t pace_ns = (o.fps > 0 && !source->live()) ? 1000000000ull / o.fps : 0;
     uint64_t pace_start = 0;
 
@@ -453,7 +457,7 @@ int run(const Options& o) {
         << VK_API_VERSION_PATCH(di.api_version) << ")\n"
         << "  input    : " << source->describe() << "\n"
         << "  detector : " << detector->name() << (o.pad ? " (pad " + std::to_string(o.pad) + " px)" : "")
-        << (o.hold ? " (hold " + std::to_string(o.hold) + " frames)" : "")
+        << (o.hold ? " (hold " + std::to_string(o.hold) + " frames, grow " + std::to_string(o.hold_grow_pct) + " %)" : "")
         << (pace_ns ? " (paced to " + std::to_string(o.fps) + " fps)" : "")
         << (o.on_detector_error == OnDetectorError::Full ? "" : " (exit on detector error)") << "\n"
         << "  upload   : " << (direct ? "direct (GPU reads host-visible memory, no copy)" : "staging copy") << "\n"
@@ -489,7 +493,7 @@ int run(const Options& o) {
             << VK_API_VERSION_PATCH(di.api_version) << "\n"
             << "# kernel: " << kernelRelease() << "\n"
             << "# input: " << source->describe() << "\n"
-            << "# detector: " << detector->name() << " | pad " << o.pad << " | hold " << o.hold
+            << "# detector: " << detector->name() << " | pad " << o.pad << " | hold " << o.hold << " | hold_grow " << o.hold_grow_pct
             << " | on_error " << (o.on_detector_error == OnDetectorError::Full ? "full" : "exit") << "\n"
             << "# pacing_fps: " << (pace_ns ? std::to_string(o.fps) : std::string("none")) << "\n"
             << "# anonymize: " << modeName(o.anon.mode) << " | block " << o.anon.block << "\n"
@@ -575,6 +579,7 @@ int run(const Options& o) {
                    {"block", EventLog::num(uint64_t(o.anon.block))},
                    {"pad", EventLog::num(uint64_t(o.pad))},
                    {"hold", EventLog::num(uint64_t(o.hold))},
+                   {"hold_grow_pct", EventLog::num(uint64_t(o.hold_grow_pct))},
                    {"window", EventLog::boolean(presenter != nullptr)},
                    {"output", sink ? EventLog::str(sink->describe()) : "null"},
                    {"stores_raw_frames", EventLog::boolean(!o.record.empty() || !o.dump_raw.empty())},

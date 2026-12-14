@@ -44,7 +44,7 @@ Checked against the code on this branch on 14 Dec 2026.
 | `--detector` | What gets hidden | Use |
 |---|---|---|
 | `full` *(default for camera/file input)* | the whole frame | privacy-safe default, needs no model |
-| `yunet[:gpu=N,fp16=0,score=0.6,resize=linear]` | faces found by YuNet (ncnn) | face anonymization; misses are possible, so combine with `--hold` and `--pad` |
+| `yunet[:gpu=N,fp16=0,score=0.6,resize=linear]` | faces found by YuNet (ncnn) | face anonymization; misses are possible, so combine with `--hold` (held boxes widen with the face's speed and `--hold-grow`) and `--pad` |
 | `A+B` (e.g. `yunet+static:0,0,200,720`) | the union of what each part hides | faces plus fixed privacy zones (a window, a screen, a door); if any part fails on a frame, the whole frame is hidden |
 | `static:x,y,w,h;...` | fixed rectangles | e.g. a door or a desk in a fixed camera view |
 | `pattern` *(default for `--input test`)* | the test pattern's own moving subjects. This is an oracle for testing region anonymization, **not a detector**. | development and benchmarks |
