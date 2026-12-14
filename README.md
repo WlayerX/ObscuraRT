@@ -146,8 +146,8 @@ sudo modprobe v4l2loopback video_nr=10 card_label="ObscuraRT" exclusive_caps=1
 ```
 
 Running unattended (a camera anonymized into a virtual camera, restarted by systemd):
-`packaging/obscura-rt.conf` holds the options (`key value` lines, the option names without `--`; options on
-the command line after `--config` win) and `packaging/obscura-rt.service` is a hardened unit that can only
+`cmake --install` / `cpack -G DEB` (see BUILD.md) install it as a service. `packaging/obscura-rt.conf.in` holds the options (`key value` lines, the option names without `--`; options on
+the command line after `--config` win) and `packaging/obscura-rt.service.in` is a hardened unit that can only
 reach video and GPU devices and has no network. `--event-log PATH` appends one JSON object per line: `start`
 (version, device, input, detector and anonymization settings), `status` every `--event-interval` seconds
 (frames, fps, mean boxes, frames without any box, detector errors), `detector_error`, `input_lost` /
@@ -155,7 +155,7 @@ reach video and GPU devices and has no network. `--event-log PATH` appends one J
 positions.
 
 ```bash
-./build/obscura_rt --config packaging/obscura-rt.conf --input v4l2:/dev/video2   # command line overrides the file
+./build/obscura_rt --config build/packaging/obscura-rt.conf --input v4l2:/dev/video2   # command line overrides the file
 ```
 
 Window keys: **M** pixelate → fill → blur, **+/-** block size (not below 8 px), **B** box outlines, **Q/Esc** quit; with `--unsafe-debug` also **Space** anonymization on/off and **S** side-by-side. `--help` lists every option.

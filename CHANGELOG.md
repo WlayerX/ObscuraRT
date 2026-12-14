@@ -18,6 +18,7 @@
 ### Unattended operation
 - **`--config PATH`**: options from a file (`key value` or `key = value`, `#` comments, double quotes); later command-line options win. Nested `config` lines are refused.
 - **`--event-log PATH`** (JSON Lines, appended and flushed per event) and **`--event-interval S`** (default 60, 0 = no status events): `start` with every setting that decides what gets hidden, periodic `status` (frames, fps, mean boxes, frames without boxes, detector errors, GPU ms), rate-limited `detector_error`, `input_lost` / `input_reconnected` / `input_gave_up` from the reconnecting camera, and `stop` with its reason (frame limit, signal, window closed, input ended/lost, output closed, or the error). No image content and no box coordinates.
+- **`cmake --install` and `cpack -G DEB`**: binaries, systemd unit, config (a conffile), docs and the YuNet model when present; the unit and config get the install prefix's paths.
 - **`packaging/`**: a hardened systemd unit (`DynamicUser`, only `video4linux` and `drm` devices, no network, read-only system) and a commented example config for camera → v4l2loopback.
 
 ### Anonymization

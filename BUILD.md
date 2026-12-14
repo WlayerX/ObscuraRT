@@ -64,6 +64,23 @@ Tested on Ubuntu 25.10 with:
 | `OBSCURA_SANITIZE` | `OFF` | build with AddressSanitizer + UndefinedBehaviorSanitizer (use with `-DCMAKE_BUILD_TYPE=Debug`; run with `ASAN_OPTIONS=detect_leaks=0`, since Mesa keeps allocations until exit) |
 | `CMAKE_BUILD_TYPE` | `Release` | |
 
+## Install and package
+
+```bash
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr   # /usr/local is the default
+cmake --build build -j
+sudo cmake --install build                          # or: cd build && cpack -G DEB && sudo apt install ./obscura-rt_*.deb
+sudo systemctl daemon-reload && sudo systemctl enable --now obscura-rt
+```
+
+This installs `obscura_rt`, `obscura_eval`, a systemd unit (`lib/systemd/system/obscura-rt.service`, hardened, see
+`packaging/obscura-rt.service.in`), the example config (`/etc/obscura-rt/obscura-rt.conf` for the `/usr` prefix,
+`<prefix>/etc/obscura-rt/` otherwise; a conffile in the .deb, so local edits survive upgrades), the docs and
+`tools/summarize.py`. The YuNet model is installed to `share/obscura-rt/yunet/` when ncnn is built in and
+`models/yunet/` exists (run `tools/get_yunet.sh` first); without it, set `detector full` in the config. The unit
+and the config hold absolute paths under the prefix, so configure with the prefix you install to. The .deb's
+dependencies come from `dpkg-shlibdeps`. With ncnn linked in statically each binary is about 26 MB.
+
 ## Troubleshooting
 
 - **`glfwInit failed`**: there is no display. Use `--headless`.

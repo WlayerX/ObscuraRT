@@ -10,10 +10,10 @@ output  v4l2:/dev/video10
 headless
 quiet
 
-# Face detector (build with ncnn, then tools/get_yunet.sh and copy models/yunet/ to
-# /usr/local/share/obscura-rt/yunet/). Pad boxes so that hair, ears and chin are
+# Face detector (build with ncnn and run tools/get_yunet.sh before cmake --install, so
+# the model is installed too). Until then, replace "yunet:..." with "full". Pad boxes so that hair, ears and chin are
 # covered too; hold boxes for a few frames across detector misses.
-detector yunet:model=/usr/local/share/obscura-rt/yunet
+detector yunet:model=@CMAKE_INSTALL_FULL_DATADIR@/obscura-rt/yunet
 pad     24
 hold    5
 

@@ -53,6 +53,17 @@ jobs:
       - name: Summarize CSV
         run: python3 tools/summarize.py smoke.csv
 
+      - name: Config file, event log and .deb package
+        run: |
+          printf 'input test\nres 320x180\nframes 20\nheadless\nevent-log ev.jsonl\n' > ci.conf
+          ./build/obscura_rt --config ci.conf --quiet
+          grep -q '"event":"start"' ev.jsonl && grep -q '"reason":"frame limit"' ev.jsonl
+          cmake -S . -B build-deb -DCMAKE_INSTALL_PREFIX=/usr -DOBSCURA_BUILD_TESTS=OFF
+          cmake --build build-deb -j"$(nproc)"
+          (cd build-deb && cpack -G DEB)
+          dpkg-deb -c build-deb/obscura-rt_*.deb | grep -q usr/lib/systemd/system/obscura-rt.service
+          dpkg-deb -I build-deb/obscura-rt_*.deb conffiles | grep -q /etc/obscura-rt/obscura-rt.conf
+
   sanitize:
     runs-on: ubuntu-24.04
     steps:
