@@ -131,8 +131,12 @@ public:
     bool hasGroundTruth() const override { return has_truth_; }
     bool live() const override { return true; }
     uint64_t reconnects() const { return reconnects_; }
+    /// Called (on the capture thread, if any) with "input_lost", "input_reconnected" or
+    /// "input_gave_up" and a detail text. Set it before the first next().
+    void setEventHandler(std::function<void(const std::string&, const std::string&)> h) { on_event_ = std::move(h); }
 
 private:
+    std::function<void(const std::string&, const std::string&)> on_event_;
     Factory factory_;
     std::unique_ptr<FrameSource> inner_;
     uint32_t max_wait_s_;

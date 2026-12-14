@@ -37,6 +37,8 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] `--direct-upload on`: skip the staging copy on unified memory (tested; to be measured on the 760M / Pi 5 before it becomes a default)
 - [x] Camera reconnect after a USB drop (`--reconnect S`); still to be tried with a real unplug
 - [x] Replay pacing (`--fps` for file/test input)
+- [x] Unattended operation: `--config FILE`, JSON Lines `--event-log` (start/stop with settings, periodic status, detector errors, camera lost/reconnected; no pixels, no box positions), hardened systemd unit and example config in `packaging/`
+- [ ] Run the systemd unit for a few days on a real camera + v4l2loopback
 
 ### Performance pass (Dec 2026)
 - [x] Workgroup-per-block anonymize kernel with shared-memory reduction; the serial kernel is kept for ≤ 8 px blocks (crossover measured on both GPUs)

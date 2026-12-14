@@ -10,6 +10,7 @@
 // Every frame produces one CSV row; see docs/MEASUREMENT.md for what each column means.
 
 #include "detector.h"
+#include "event_log.h"
 #include "frame_pipeline.h"
 #include "frame_sink.h"
 #include "frame_source.h"
@@ -89,6 +90,8 @@ struct Options {
     uint32_t reconnect_s = 10;   // cameras: reopen for up to N s after frames stop (0 = off)
     Toggle capture_thread = Toggle::Auto;
     bool direct_upload = false;
+    std::string event_log;
+    uint32_t event_interval_s = 60;
 };
 
 void usage() {
@@ -150,6 +153,14 @@ void usage() {
         "                      GPUs (not yet measured there, so off by default)    [off]\n"
         "  --quiet             no per-second log lines\n"
         "\n"
+        "operation\n"
+        "  --config PATH       read options from PATH (\"key value\" lines, # comments);\n"
+        "                      options on the command line come after and win\n"
+        "  --event-log PATH    append JSON Lines events to PATH: start (settings), status\n"
+        "                      every --event-interval s, detector errors, camera lost /\n"
+        "                      reconnected, stop. No pixels and no box positions.\n"
+        "  --event-interval S  seconds between status events (0 = none)          [60]\n"
+        "\n"
         "debugging\n"
         "  --unsafe-debug      allow what shows or stores unanonymized frames or weakens\n"
         "                      anonymization: --side-by-side, --dump-raw, --record,\n"
@@ -179,13 +190,24 @@ uint64_t parseUint(const std::string& opt, const std::string& v, uint64_t lo, ui
 }
 
 std::optional<Options> parse(int argc, char** argv) {
+    // --config files are expanded in place; anything after them on the command line wins.
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--config") {
+            if (i + 1 >= argc) throw std::runtime_error("--config needs a value");
+            for (auto& a : readConfigArgs(argv[++i])) args.push_back(std::move(a));
+        } else {
+            args.push_back(argv[i]);
+        }
+    }
     Options o;
     bool frames_set = false;
-    for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
+    const size_t argn = args.size();
+    for (size_t i = 0; i < argn; ++i) {
+        std::string a = args[i];
         auto val = [&]() -> std::string {
-            if (i + 1 >= argc) throw std::runtime_error(a + " needs a value");
-            return argv[++i];
+            if (i + 1 >= argn) throw std::runtime_error(a + " needs a value");
+            return args[++i];
         };
         if (a == "-h" || a == "--help") { usage(); std::exit(0); }
         else if (a == "--list-devices") { VulkanContext::listDevices(); std::exit(0); }
@@ -270,6 +292,8 @@ std::optional<Options> parse(int argc, char** argv) {
         else if (a == "--quiet") o.quiet = true;
         else if (a == "--output") o.output = val();
         else if (a == "--unsafe-debug") o.unsafe_debug = true;
+        else if (a == "--event-log") o.event_log = val();
+        else if (a == "--event-interval") o.event_interval_s = uint32_t(parseUint(a, val(), 0, 86400));
         else throw std::runtime_error("unknown option " + a + " (see --help)");
     }
     if (o.width & 1u) throw std::runtime_error("--res width must be even");
@@ -351,11 +375,31 @@ int run(const Options& o) {
     std::signal(SIGTERM, onSignal);
     std::signal(SIGPIPE, SIG_IGN);  // a closed --output pipe ends the run cleanly (EPIPE)
 
+    // Event log first, so a failed start is recorded too. The stop event is written on
+    // every way out of run(), errors included.
+    std::unique_ptr<EventLog> events = o.event_log.empty() ? std::make_unique<EventLog>()
+                                                           : std::make_unique<EventLog>(o.event_log);
+    std::string stop_reason = "error";
+    uint64_t total_frames = 0, det_errors = 0;
+    struct StopEvent {
+        EventLog& ev;
+        const std::string& reason;
+        const uint64_t &frames, &errors;
+        ~StopEvent() {
+            ev.write("stop", {{"reason", EventLog::str(reason)}, {"frames", EventLog::num(frames)},
+                              {"detector_error_frames", EventLog::num(errors)}});
+        }
+    } stop_event{*events, stop_reason, total_frames, det_errors};
+    try {
+
     std::unique_ptr<FrameSource> source = makeSource(o.input, o.width, o.height, o.fps, o.loop, o.pixfmt);
     if (source->live() && o.reconnect_s > 0) {
         source.reset();  // ReconnectingSource opens it again (and again after a drop)
-        source = std::make_unique<ReconnectingSource>(
+        auto rs = std::make_unique<ReconnectingSource>(
             [=] { return makeSource(o.input, o.width, o.height, o.fps, o.loop, o.pixfmt); }, o.reconnect_s, &g_stop);
+        EventLog* ev = events.get();
+        rs->setEventHandler([ev](const std::string& e, const std::string& d) { ev->write(e, {{"detail", EventLog::str(d)}}); });
+        source = std::move(rs);
     }
     const bool live = source->live();
     if (o.capture_thread == Toggle::On || (o.capture_thread == Toggle::Auto && live))
@@ -478,7 +522,7 @@ int run(const Options& o) {
     cols.push_back({"capture -> submit", [](const Row& r) { return r.capture_to_submit_ms; }, {}});
     cols.push_back({"capture -> present submit", [](const Row& r) { return r.capture_to_present_submit_ms; }, {}});
 
-    uint64_t total_frames = 0, measured = 0, first_submit_ns = 0, last_submit_ns = 0, det_errors = 0;
+    uint64_t measured = 0, first_submit_ns = 0, last_submit_ns = 0;
     double last_gpu_total = kNaN;
     auto finalize = [&](const Row& r) {
         ++total_frames;
@@ -518,12 +562,32 @@ int run(const Options& o) {
     bool sink_closed = false;
     int64_t last_slot = -1;
 
+    events->write("start",
+                  {{"version", EventLog::str(std::string(OBSCURA_VERSION) + " (" + OBSCURA_GIT_REV + ")")},
+                   {"device", EventLog::str(di.name)},
+                   {"input", EventLog::str(source->describe())},
+                   {"detector", EventLog::str(detector->name())},
+                   {"on_detector_error", EventLog::str(o.on_detector_error == OnDetectorError::Full ? "full" : "exit")},
+                   {"mode", EventLog::str(modeName(o.anon.mode))},
+                   {"block", EventLog::num(uint64_t(o.anon.block))},
+                   {"pad", EventLog::num(uint64_t(o.pad))},
+                   {"hold", EventLog::num(uint64_t(o.hold))},
+                   {"window", EventLog::boolean(presenter != nullptr)},
+                   {"output", sink ? EventLog::str(sink->describe()) : "null"},
+                   {"stores_raw_frames", EventLog::boolean(!o.record.empty() || !o.dump_raw.empty())},
+                   {"unsafe_debug", EventLog::boolean(o.unsafe_debug)}});
+    const uint64_t status_ns = uint64_t(o.event_interval_s) * 1000000000ull;
+    uint64_t status_t0 = monotonicNs(), status_frames = 0, status_boxes = 0, status_empty = 0, status_errors = 0;
+
     uint64_t last_log_ns = monotonicNs(), last_log_frame = 0;
     uint64_t frame = 0;
-    for (; !g_stop && !sink_closed && (o.frames == 0 || frame < o.frames); ++frame) {
+    stop_reason = "frame limit";
+    for (; (o.frames == 0 || frame < o.frames); ++frame) {
+        if (g_stop) { stop_reason = "signal"; break; }
+        if (sink_closed) { stop_reason = "output closed"; break; }
         if (presenter) {
             InputEvents ev = presenter->poll();
-            if (ev.quit) break;
+            if (ev.quit) { stop_reason = "window closed"; break; }
             if ((ev.toggle_anon || ev.toggle_sbs) && !o.unsafe_debug) {
                 if (!warned_keys)
                     log << "[keys] Space and S show unanonymized frames; start with --unsafe-debug to use them\n";
@@ -546,7 +610,10 @@ int run(const Options& o) {
             timespec ts{time_t(due / 1000000000ull), long(due % 1000000000ull)};
             while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
         }
-        if (!source->next(fr)) break;
+        if (!source->next(fr)) {
+            stop_reason = g_stop ? "signal" : source->live() ? "input lost" : "input ended";
+            break;
+        }
 
         Row row;
         row.frame = frame;
@@ -569,9 +636,13 @@ int run(const Options& o) {
             if (o.on_detector_error == OnDetectorError::Exit) throw std::runtime_error("detector: " + det_error);
             row.det_error = true;
             ++det_errors;
-            if (det_errors <= 3 || det_errors % 100 == 0)
+            if (det_errors <= 3 || det_errors % 100 == 0) {
                 std::cerr << "[detector] frame " << frame << ": " << det_error << "; hiding the whole frame ("
                           << det_errors << " failed frame" << (det_errors == 1 ? "" : "s") << " so far)\n";
+                events->write("detector_error", {{"frame", EventLog::num(frame)},
+                                                 {"message", EventLog::str(det_error)},
+                                                 {"count", EventLog::num(det_errors)}});
+            }
         }
         source->release();
         padAndClip(boxes, o.pad, W, H);
@@ -634,6 +705,25 @@ int run(const Options& o) {
             last_log_ns = t5;
             last_log_frame = frame + 1;
         }
+
+        // Event log status: what was hidden, not where. Frames without any box are worth
+        // watching: with a working detector and people in view they should be rare.
+        ++status_frames;
+        status_boxes += boxes.size();
+        status_empty += boxes.empty() ? 1 : 0;
+        status_errors += det_error.empty() ? 0 : 1;
+        if (status_ns && events->enabled() && t5 - status_t0 >= status_ns) {
+            const double secs = double(t5 - status_t0) * 1e-9;
+            events->write("status", {{"frames_total", EventLog::num(frame + 1)},
+                                     {"frames", EventLog::num(status_frames)},
+                                     {"fps", EventLog::num(double(status_frames) / secs)},
+                                     {"mean_boxes", EventLog::num(double(status_boxes) / double(status_frames))},
+                                     {"frames_without_boxes", EventLog::num(status_empty)},
+                                     {"detector_error_frames", EventLog::num(status_errors)},
+                                     {"gpu_ms", EventLog::num(last_gpu_total)}});
+            status_t0 = t5;
+            status_frames = status_boxes = status_empty = status_errors = 0;
+        }
     }
 
     // Finish the frames still in flight, oldest first, so the CSV stays in frame order.
@@ -681,6 +771,11 @@ int run(const Options& o) {
         log << "wrote " << o.csv << "\n";
     }
     return 0;
+
+    } catch (const std::exception& e) {
+        stop_reason = std::string("error: ") + e.what();
+        throw;
+    }
 }
 
 }  // namespace

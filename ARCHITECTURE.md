@@ -21,6 +21,8 @@
 | `include/detector.h`, `src/detector.cpp` | `Detector` interface (+ `validate()` at start) + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `detectOrHideAll` (a detector error hides the whole frame); `padAndClip` |
 | `include/presenter.h`, `src/presenter.cpp` | GLFW window, swapchain, `vkCmdBlitImage` to the swapchain (letterboxed, optional side by side), keys |
 | `src/main.cpp` | CLI (option checks, `--unsafe-debug` gate), frame loop, streamed CSV, fixed-memory summary (`Reservoir` in `include/stats.h`) |
+| `include/event_log.h`, `src/event_log.cpp` | `--event-log` (thread-safe JSON Lines, no pixels or box positions) and `--config` file parsing |
+| `packaging/` | hardened systemd unit and example config for unattended camera → v4l2loopback use |
 | `include/eval.h`, `src/eval.cpp`, `src/eval_main.cpp` | `obscura_eval`: WIDER ground-truth parser, exact union coverage, per-size statistics; runs the same detector + padding as `obscura_rt` on still images |
 | `src/reference.cpp`, `tests/selftest.cpp` | CPU reference + GPU self-test |
 
@@ -85,7 +87,8 @@ ObscuraRT fails closed where it can:
 - a detector that throws on a frame → that whole frame is hidden (`--on-detector-error full`, default) or the run stops (`exit`);
 - configuration that would hide nothing (a `static:` box outside the frame, `pattern` without the test pattern) → error before the first frame;
 - options that show or store raw frames or weaken anonymization → refused without `--unsafe-debug`;
-- a camera that stops delivering frames for 3 s, or an output reader that goes away → the run ends; nothing raw is shown in between.
+- a camera that stops delivering frames for 3 s is reopened for up to `--reconnect` seconds, then the run ends (systemd restarts it); an output reader that goes away ends the run; nothing raw is shown in between;
+- every way out of the run writes a `stop` event with its reason to `--event-log`, so a log reader can tell a planned stop from a failure.
 
 A detector that runs but **misses** a face is not detectable from inside the pipeline; `--hold`, `--pad` and `--mode fill` reduce the damage, and an accuracy check on labelled data is still open (ROADMAP M3).
 

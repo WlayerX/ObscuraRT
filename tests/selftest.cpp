@@ -4,6 +4,7 @@
 
 #include "detector.h"
 #include "eval.h"
+#include "event_log.h"
 #include "frame_pipeline.h"
 #include "frame_source.h"
 #include "mjpeg.h"
@@ -490,6 +491,32 @@ int main(int argc, char** argv) {
                  st.buckets[2].faces == 1 && std::abs(st.buckets[2].coverage_sum - 0.5625) < 1e-9 &&
                  st.hidden_area == 1000.0 && st.hidden_outside_faces == 0.0;
             check("evaluation statistics by face size, invalid faces skipped", ok);
+        }
+
+        // Config file -> arguments; JSON escaping of the event log.
+        {
+            char tmpl[] = "/tmp/obscura_cfg_XXXXXX";
+            const int fd = mkstemp(tmpl);
+            const std::string text = "# deployment\n  input v4l2:/dev/video0 \n--res=1280x720\nheadless\n"
+                                     "detector \"static:1,2,3,4;5,6,7,8\"  # two boxes\n\nfill = 0,0,0\n";
+            bool ok = fd >= 0 && write(fd, text.data(), text.size()) == ssize_t(text.size());
+            if (fd >= 0) close(fd);
+            const std::vector<std::string> want = {"--input", "v4l2:/dev/video0", "--res", "1280x720", "--headless",
+                                                   "--detector", "static:1,2,3,4;5,6,7,8", "--fill", "0,0,0"};
+            ok = ok && readConfigArgs(tmpl) == want;
+            auto rejects = [&](const std::string& t) {
+                FILE* f = std::fopen(tmpl, "w");
+                std::fputs(t.c_str(), f);
+                std::fclose(f);
+                try { readConfigArgs(tmpl); } catch (const std::exception&) { return true; }
+                return false;
+            };
+            ok = ok && rejects("config other.conf\n") && rejects("frames \"12\n") && rejects("Bad!key 1\n");
+            std::remove(tmpl);
+            check("config file parsing (comments, quotes, '=', rejects nesting)", ok);
+            check("event log JSON escaping",
+                  EventLog::str("a\"b\\c\n\x01") == "\"a\\\"b\\\\c\\n\\u0001\"" &&
+                      EventLog::num(std::nan("")) == "null" && EventLog::num(uint64_t(7)) == "7");
         }
 
         // Reservoir: exact below capacity, bounded memory and a fair sample above it.

@@ -15,6 +15,11 @@
 - **Reconnect** (`--reconnect S`, default 10 s): when a camera stops delivering frames, it is reopened with backoff; the frame size must stay the same. Nothing is shown or sent while it is gone.
 - **Capture thread** (`--capture-thread auto|on|off`, auto = cameras): capture and MJPEG decode overlap detection and GPU work. A slow pipeline drops the oldest queued camera frame. Files and the test pattern stay on the main thread by default, so benchmarks are unchanged.
 
+### Unattended operation
+- **`--config PATH`**: options from a file (`key value` or `key = value`, `#` comments, double quotes); later command-line options win. Nested `config` lines are refused.
+- **`--event-log PATH`** (JSON Lines, appended and flushed per event) and **`--event-interval S`** (default 60, 0 = no status events): `start` with every setting that decides what gets hidden, periodic `status` (frames, fps, mean boxes, frames without boxes, detector errors, GPU ms), rate-limited `detector_error`, `input_lost` / `input_reconnected` / `input_gave_up` from the reconnecting camera, and `stop` with its reason (frame limit, signal, window closed, input ended/lost, output closed, or the error). No image content and no box coordinates.
+- **`packaging/`**: a hardened systemd unit (`DynamicUser`, only `video4linux` and `drm` devices, no network, read-only system) and a commented example config for camera → v4l2loopback.
+
 ### Fixes
 - **MJPEG colour range.** Webcam MJPEG frames are full-range JPEG (Y and C 0..255, `V4L2_COLORSPACE_JPEG`), but they were passed on as if they were limited-range BT.601 YUYV, which crushed blacks and clipped whites in the shown frame and in the face detector's input. They are now rescaled to limited range when decoded (a lookup table per sample).
 

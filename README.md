@@ -144,6 +144,19 @@ sudo modprobe v4l2loopback video_nr=10 card_label="ObscuraRT" exclusive_caps=1
   ffmpeg -f rawvideo -pix_fmt yuyv422 -s 1280x720 -r 30 -i - -c:v libx264 -pix_fmt yuv420p out.mp4
 ```
 
+Running unattended (a camera anonymized into a virtual camera, restarted by systemd):
+`packaging/obscura-rt.conf` holds the options (`key value` lines, the option names without `--`; options on
+the command line after `--config` win) and `packaging/obscura-rt.service` is a hardened unit that can only
+reach video and GPU devices and has no network. `--event-log PATH` appends one JSON object per line: `start`
+(version, device, input, detector and anonymization settings), `status` every `--event-interval` seconds
+(frames, fps, mean boxes, frames without any box, detector errors), `detector_error`, `input_lost` /
+`input_reconnected` / `input_gave_up`, and `stop` with the reason. It never contains image content or box
+positions.
+
+```bash
+./build/obscura_rt --config packaging/obscura-rt.conf --input v4l2:/dev/video2   # command line overrides the file
+```
+
 Window keys: **M** pixelate/fill, **+/-** block size (not below 8 px), **B** box outlines, **Q/Esc** quit; with `--unsafe-debug` also **Space** anonymization on/off and **S** side-by-side. `--help` lists every option.
 
 > `--side-by-side`, `--dump-raw`, `--record` and the Space/S keys show or store unanonymized frames, so they need `--unsafe-debug`. Use them only for local debugging, and only with people who agreed to be filmed.

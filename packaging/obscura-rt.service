@@ -1,0 +1,63 @@
+# ObscuraRT as a system service: anonymize one camera into a v4l2loopback device.
+#
+#   sudo install -m 0755 build/obscura_rt /usr/local/bin/
+#   sudo install -d /usr/local/share/obscura-rt && sudo cp -r models/yunet /usr/local/share/obscura-rt/
+#   sudo install -d /etc/obscura-rt && sudo install -m 0644 packaging/obscura-rt.conf /etc/obscura-rt/
+#   sudo install -m 0644 packaging/obscura-rt.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now obscura-rt
+#   journalctl -u obscura-rt -f            # console log
+#   tail -f /var/log/obscura-rt/events.jsonl   # event log (no pixels)
+#
+# Other programs should read the loopback device only, never the camera itself.
+# Give the camera device to the service alone (udev rule, group, or both) so that
+# nothing can bypass the anonymizer.
+
+[Unit]
+Description=ObscuraRT on-device video anonymization
+Documentation=https://github.com/WlayerX/ObscuraRT
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/obscura_rt --config /etc/obscura-rt/obscura-rt.conf
+# A camera that is gone for longer than --reconnect ends the run; start again.
+Restart=always
+RestartSec=5
+
+DynamicUser=yes
+SupplementaryGroups=video render
+LogsDirectory=obscura-rt
+LogsDirectoryMode=0750
+
+# Hardening: needs only the camera, the loopback device and the GPU.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-drm rw
+# NVIDIA's proprietary driver also needs its own nodes:
+# DeviceAllow=/dev/nvidiactl rw
+# DeviceAllow=/dev/nvidia0 rw
+# DeviceAllow=/dev/nvidia-uvm rw
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

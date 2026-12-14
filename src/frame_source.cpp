@@ -380,6 +380,7 @@ bool ReconnectingSource::next(FrameRef& out) {
             last_describe_ = inner_->describe();
             inner_.reset();  // closes the device
             std::cerr << "[input] source lost; trying to reopen for up to " << max_wait_s_ << " s\n";
+            if (on_event_) on_event_("input_lost", last_describe_);
         }
         const uint64_t deadline = monotonicNs() + uint64_t(max_wait_s_) * 1000000000ull;
         uint64_t backoff_ms = 250;
@@ -394,6 +395,7 @@ bool ReconnectingSource::next(FrameRef& out) {
                 inner_ = std::move(s);
                 ++reconnects_;
                 std::cerr << "[input] reconnected (" << reconnects_ << ")\n";
+                if (on_event_) on_event_("input_reconnected", inner_->describe());
             } catch (const std::exception& e) {
                 last_error = e.what();
                 for (uint64_t waited = 0; waited < backoff_ms && !stopping(); waited += 50) usleep(50000);
@@ -401,9 +403,11 @@ bool ReconnectingSource::next(FrameRef& out) {
             }
         }
         if (!inner_) {
-            if (!stopping())
+            if (!stopping()) {
                 std::cerr << "[input] gave up after " << max_wait_s_ << " s"
                           << (last_error.empty() ? "" : ": " + last_error) << "\n";
+                if (on_event_) on_event_("input_gave_up", last_error);
+            }
             return false;
         }
     }
