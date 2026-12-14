@@ -4,6 +4,8 @@
 
 #include "vulkan_context.h"
 
+#include <atomic>
+
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -33,11 +35,16 @@ uint64_t monotonicNs() {
     return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
 }
 
+static std::atomic<uint32_t> g_validation_errors{0};
+
+uint32_t VulkanContext::validationErrorCount() { return g_validation_errors.load(); }
+
 static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
                                                     VkDebugUtilsMessageTypeFlagsEXT,
                                                     const VkDebugUtilsMessengerCallbackDataEXT* data,
                                                     void*) {
     const char* tag = severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warn";
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ++g_validation_errors;
     std::cerr << "[validation " << tag << "] " << data->pMessage << "\n";
     return VK_FALSE;
 }

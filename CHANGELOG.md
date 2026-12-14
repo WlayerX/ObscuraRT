@@ -1,0 +1,27 @@
+# Changelog
+
+## Unreleased (towards v0.2.0)
+
+### Safety
+- **`--unsafe-debug` gate.** Options that show or store unanonymized frames, or weaken anonymization, are refused without it: `--side-by-side`, `--dump-raw`, `--record`, `--detector none`, and pixelation blocks below 8 px. The Space (anonymization off) and S (side by side) window keys do nothing without it, and the window title says `[UNSAFE DEBUG]` when it is on.
+- **No more silent "hide nothing".** Before, `--block 1` (and `--block 0`) produced the raw frame, a negative `--pad` deleted every box, and a `static:` box outside the frame hid nothing, all with exit code 0. Now `--block` must be 1–256 (8–256 without `--unsafe-debug`), `--pad` ≥ 0, `--fill` 0–255, and a `static:` box outside the frame is an error at start.
+- **Fail closed on detector errors.** If the detector throws on a frame, that whole frame is hidden (`--on-detector-error full`, default) or the run stops (`exit`). Counted in the new `det_error` CSV column and in the summary.
+- Readable errors for malformed numbers (`--frames: expected a whole number (0 or more), got 'abc'` instead of `stoull`).
+
+### Output
+- **`--output SPEC`** sends every anonymized frame on: `file:PATH` (raw YUYV), `file:-` (stdout, e.g. into ffmpeg; logs then go to stderr) or `v4l2:/dev/videoN` (a v4l2loopback virtual camera). A new compute pass (`shaders/rgba_to_yuyv.comp`) encodes the **anonymized** image to YUYV on the GPU; the raw image is never encoded. The frame is handed over as soon as its GPU work finishes (new `sink_ms` column). A reader that closes the pipe ends the run cleanly. The v4l2loopback path has not been tried on a device yet.
+
+### Long runs
+- The CSV is streamed as frames complete instead of being written at exit, and the exit summary uses a fixed-size random sample (exact up to 131 072 frames), so memory no longer grows with the run. 200 000 frames: peak RSS 101 MB, against 91 MB for 2 000.
+
+### Tests, CI and supply chain
+- Self-test: `--output` encode vs a CPU reference (and fill-colour check inside boxes), YuNet decode + NMS on hand-made tensors (`src/yunet_decode.cpp`, now independent of ncnn), fail-closed detector errors, static-box validation, summary statistics. With `--validation`, any validation-layer error fails the test.
+- CI: validation layers on, an output smoke run, a check that unsafe options are refused, an ASan + UBSan job, and an ncnn job that builds the YuNet backend and runs it on the test pattern.
+- `tools/get_yunet.sh` verifies the pnnx archive's SHA-256 before running it; `tools/build_ncnn.sh` checks that the release tag still points at the pinned commit.
+- `OBSCURA_SANITIZE` CMake option.
+
+### Docs
+- README, ARCHITECTURE, BUILD, QUICKSTART, MEASUREMENT and ROADMAP updated; stale "ncnn planned / no detector backend yet" statements removed.
+
+### CSV format
+- Two new columns at the end: `det_error`, `sink_ms`. `tools/summarize.py` reads columns by name and is unaffected.

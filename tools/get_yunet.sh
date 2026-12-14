@@ -15,6 +15,8 @@ PNNX_DIR="$ROOT/third_party/pnnx-dl/pnnx-$PNNX_TAG-linux"
 ZOO="https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet"
 RAW="https://raw.githubusercontent.com/opencv/opencv_zoo/main/models/face_detection_yunet"
 ONNX_SHA256="8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+# pnnx-20261020-linux.zip as published on 14 Dec 2026. Override both for another tag.
+PNNX_SHA256="${PNNX_SHA256:-6cfff631178e02e62542e72bf14e0045dfce62095bbc1f633176e9c0778ab8a6}"
 
 mkdir -p "$OUT"
 if [ ! -f "$OUT/face_detection_yunet_2023mar.onnx" ]; then
@@ -27,6 +29,9 @@ if [ ! -x "$PNNX_DIR/pnnx" ]; then
   mkdir -p "$ROOT/third_party/pnnx-dl"
   curl -fsSL -o "$ROOT/third_party/pnnx-dl/pnnx-$PNNX_TAG-linux.zip" \
     "https://github.com/pnnx/pnnx/releases/download/$PNNX_TAG/pnnx-$PNNX_TAG-linux.zip"
+  # Verify before running anything from the archive.
+  echo "$PNNX_SHA256  $ROOT/third_party/pnnx-dl/pnnx-$PNNX_TAG-linux.zip" | sha256sum -c - \
+    || { rm -f "$ROOT/third_party/pnnx-dl/pnnx-$PNNX_TAG-linux.zip"; exit 1; }
   python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" \
     "$ROOT/third_party/pnnx-dl/pnnx-$PNNX_TAG-linux.zip" "$ROOT/third_party/pnnx-dl"
   chmod +x "$PNNX_DIR/pnnx"

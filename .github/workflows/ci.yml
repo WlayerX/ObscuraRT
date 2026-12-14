@@ -4,6 +4,11 @@ on:
   push:
   pull_request:
 
+env:
+  APT_PACKAGES: >-
+    build-essential cmake libvulkan-dev glslc glslang-tools libglfw3-dev libturbojpeg0-dev
+    mesa-vulkan-drivers vulkan-tools vulkan-validationlayers
+
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04
@@ -13,9 +18,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential cmake libvulkan-dev glslc glslang-tools \
-            libglfw3-dev libturbojpeg0-dev mesa-vulkan-drivers vulkan-tools
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
 
       - name: Validate shaders
         run: |
@@ -27,11 +30,90 @@ jobs:
           cmake --build build -j"$(nproc)"
 
       # No GPU on the runner: Mesa's lavapipe (CPU Vulkan driver) runs the same SPIR-V.
-      - name: GPU self-test on lavapipe
-        run: ./build/obscura_selftest
+      - name: GPU self-test on lavapipe (validation layers on, errors fail the test)
+        run: ./build/obscura_selftest --validation
 
-      - name: Headless smoke run
-        run: ./build/obscura_rt --headless --frames 30 --warmup 5 --res 640x360 --csv smoke.csv
+      - name: Headless smoke run with an output sink
+        run: |
+          ./build/obscura_rt --headless --frames 30 --warmup 5 --res 640x360 --csv smoke.csv \
+            --output file:smoke.yuyv --validation 2> smoke.err
+          cat smoke.err
+          ! grep -q "validation error" smoke.err
+          test "$(stat -c %s smoke.yuyv)" -eq $((30 * 640 * 360 * 2))
+
+      - name: Unsafe options are refused without --unsafe-debug
+        run: |
+          for args in "--block 1" "--pad -5" "--detector none" "--side-by-side" "--dump-raw r.ppm" \
+                      "--record r.yuyv" "--detector static:5000,5000,10,10"; do
+            if ./build/obscura_rt --headless --frames 1 $args 2>/dev/null; then
+              echo "accepted: $args"; exit 1
+            fi
+          done
 
       - name: Summarize CSV
         run: python3 tools/summarize.py smoke.csv
+
+  sanitize:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - name: Build with ASan + UBSan
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DOBSCURA_SANITIZE=ON
+          cmake --build build -j"$(nproc)"
+      # Leak checking is off: Mesa keeps allocations alive until process exit.
+      - name: Self-test and smoke run
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          ./build/obscura_selftest
+          ./build/obscura_rt --headless --frames 30 --res 320x240 --output file:/dev/null \
+            --detector static:10,10,100,80
+
+  ncnn:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $APT_PACKAGES
+      - name: Cache ncnn
+        id: cache-ncnn
+        uses: actions/cache@v4
+        with:
+          path: third_party/ncnn-install
+          key: ncnn-${{ runner.os }}-${{ hashFiles('tools/build_ncnn.sh') }}
+      - name: Build ncnn
+        if: steps.cache-ncnn.outputs.cache-hit != 'true'
+        run: tools/build_ncnn.sh
+      - name: Cache YuNet model
+        uses: actions/cache@v4
+        with:
+          path: models/yunet
+          key: yunet-${{ hashFiles('tools/get_yunet.sh') }}
+      - name: Fetch and convert YuNet
+        run: tools/get_yunet.sh
+      - name: Build with ncnn (compiles the YuNet backend)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release | tee cmake.log
+          grep -q "ncnn: enabled" cmake.log
+          cmake --build build -j"$(nproc)"
+      - name: Self-test
+        run: ./build/obscura_selftest
+      # ncnn skips CPU Vulkan devices such as lavapipe, so YuNet runs on ncnn's CPU path here.
+      - name: YuNet on the test pattern (CPU), no detector errors
+        run: |
+          ./build/obscura_rt --headless --frames 60 --warmup 10 --res 640x360 --detector yunet:gpu=cpu,fp16=0 \
+            --input test --csv yunet.csv
+          python3 - <<'EOF'
+          import csv
+          rows = [r for r in csv.DictReader(l for l in open("yunet.csv") if not l.startswith("#"))]
+          assert len(rows) == 60, len(rows)
+          assert all(r["det_error"] == "0" for r in rows), "detector errors"
+          print("boxes per frame:", sorted({r["boxes"] for r in rows}))
+          EOF

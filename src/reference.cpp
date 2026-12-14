@@ -60,4 +60,20 @@ void cpuAnonymize(const std::vector<uint8_t>& src, uint32_t w, uint32_t h, const
         }
 }
 
+void cpuRgbaToYuyv(const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>& yuyv) {
+    yuyv.resize(size_t(w) * h * 2);
+    auto byte = [](double v) { return uint8_t(std::clamp(std::floor(v + 0.5), 0.0, 255.0)); };
+    auto luma = [](const uint8_t* c) { return 16.0 + (65.481 * c[0] + 128.553 * c[1] + 24.966 * c[2]) / 255.0; };
+    for (size_t i = 0, n = size_t(w) * h / 2; i < n; ++i) {
+        const uint8_t* a = rgba + i * 8;
+        const uint8_t* b = a + 4;
+        const double r = (a[0] + b[0]) / 510.0, g = (a[1] + b[1]) / 510.0, bl = (a[2] + b[2]) / 510.0;
+        uint8_t* q = yuyv.data() + i * 4;
+        q[0] = byte(luma(a));
+        q[1] = byte(128.0 - 37.797 * r - 74.203 * g + 112.0 * bl);
+        q[2] = byte(luma(b));
+        q[3] = byte(128.0 + 112.0 * r - 93.786 * g - 18.214 * bl);
+    }
+}
+
 }  // namespace obscura

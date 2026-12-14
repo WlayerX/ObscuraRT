@@ -40,6 +40,12 @@ public:
     virtual std::string name() const = 0;
     virtual void detect(const FrameInfo& frame, std::vector<Box>& out) = 0;
     virtual DetectTimings lastTimings() const { return {}; }
+    /// Called once before the first frame. Throws when the detector cannot work with this
+    /// input (for example a static box that lies entirely outside the frame), so a
+    /// configuration mistake stops the run instead of silently hiding nothing.
+    virtual void validate(uint32_t /*width*/, uint32_t /*height*/, bool /*has_ground_truth*/) const {}
+    /// True if the detector hides nothing at all (debugging only).
+    virtual bool hidesNothing() const { return false; }
 };
 
 /// Builds a detector from a CLI spec:
@@ -76,6 +82,12 @@ private:
 };
 
 float iou(const Box& a, const Box& b);
+
+/// One frame's boxes, failing closed: runs the detector and the box hold; if the detector
+/// throws, `out` becomes the whole frame and the error text is returned in `error`
+/// (the hold is not updated for that frame). Returns false on a detector error.
+bool detectOrHideAll(Detector& detector, const FrameInfo& frame, BoxHold& hold, std::vector<Box>& out,
+                     std::string& error);
 
 /// Grows each box by `pad` pixels and clips it to the frame; drops empty boxes.
 void padAndClip(std::vector<Box>& boxes, int32_t pad, uint32_t width, uint32_t height);

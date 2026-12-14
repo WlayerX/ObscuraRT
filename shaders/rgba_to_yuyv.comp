@@ -1,0 +1,40 @@
+// ObscuraRT - RGBA8 -> YUYV (YUV 4:2:2, BT.601 limited range) for the output sink.
+// Reads the anonymized output image only, never the raw one, and writes packed YUYV
+// into a host-visible buffer that the CPU hands to a file, a pipe or v4l2loopback.
+// One invocation converts one horizontal pixel pair into one 32-bit YUYV word; the
+// chroma of the pair is the average of its two pixels.
+// Keep in sync with cpuRgbaToYuyv() in src/reference.cpp.
+// SPDX-License-Identifier: AGPL-3.0-only
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(rgba8, binding = 0) uniform readonly image2D src;
+layout(std430, binding = 1) writeonly buffer Yuyv { uint words[]; } dst;
+
+layout(push_constant) uniform PC {
+    uint width;   // pixels, even
+    uint height;
+} pc;
+
+float lumaOf(vec3 c) { return 16.0 + 65.481 * c.r + 128.553 * c.g + 24.966 * c.b; }
+
+uint toByte(float v) { return uint(clamp(floor(v + 0.5), 0.0, 255.0)); }
+
+void main() {
+    uint pair = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    uint pairs = pc.width / 2u;
+    if (pair >= pairs || row >= pc.height) return;
+
+    ivec2 p = ivec2(int(pair * 2u), int(row));
+    vec3 a = imageLoad(src, p).rgb;
+    vec3 b = imageLoad(src, p + ivec2(1, 0)).rgb;
+    vec3 m = 0.5 * (a + b);
+    float u = 128.0 - 37.797 * m.r - 74.203 * m.g + 112.0 * m.b;
+    float v = 128.0 + 112.0 * m.r - 93.786 * m.g - 18.214 * m.b;
+
+    // bytes: Y0 U Y1 V (little endian)
+    dst.words[row * pairs + pair] =
+        toByte(lumaOf(a)) | (toByte(u) << 8) | (toByte(lumaOf(b)) << 16) | (toByte(v) << 24);
+}

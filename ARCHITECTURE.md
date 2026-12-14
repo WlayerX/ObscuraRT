@@ -7,17 +7,20 @@
 | File | Responsibility |
 |---|---|
 | `include/vulkan_context.h`, `src/vulkan_context.cpp` | instance, optional validation, device choice (discrete > integrated > CPU, or `--device N`), one queue with graphics + compute (+ present), buffer/image/shader helpers, `monotonicNs()` |
-| `include/frame_pipeline.h`, `src/frame_pipeline.cpp` | per-frame GPU work: upload → YUYV→RGBA → anonymize, two frames in flight, timestamp queries, optional readback |
+| `include/frame_pipeline.h`, `src/frame_pipeline.cpp` | per-frame GPU work: upload → YUYV→RGBA → anonymize [→ encode for `--output`], two frames in flight, timestamp queries, optional readback |
 | `shaders/yuyv_to_rgba.comp` | one invocation per pixel pair, BT.601 limited range; writes both the raw and the output image, so the output starts as a copy of the frame without a separate copy pass |
 | `shaders/anonymize.comp` | one 16×16 workgroup per image-aligned block that intersects a box: shared-memory block average or solid fill, optional outlines |
 | `shaders/anonymize_serial.comp` | same result, one invocation per block; used for blocks ≤ 8 px where it is faster |
+| `shaders/rgba_to_yuyv.comp` | `--output` only: the **anonymized** image → packed YUYV (BT.601 limited range) in a host-visible buffer; the raw image is never bound to it |
+| `include/frame_sink.h`, `src/frame_sink.cpp` | output sinks: raw YUYV file, stdout (`file:-`), V4L2 output device (v4l2loopback) via `VIDIOC_S_FMT` + `write()` |
 | `include/frame_source.h`, `src/frame_source.cpp` | `TestPatternSource` (synthetic, with ground-truth boxes), `FileSource` (raw YUYV in memory), `V4l2Source` (mmap streaming, driver timestamps; YUYV, or MJPEG decoded to YUYV) |
 | `include/ncnn_device.h`, `src/ncnn_device.cpp` | the only file that includes ncnn (its `simplevk` types clash with `<vulkan/vulkan.h>`): opens ncnn's GPU, takes one compute queue, hands back opaque handles that `VulkanContext(ExternalDevice)` wraps without owning |
-| `src/yunet_detector.cpp` | `--detector yunet`: YuNet on ncnn. YUYV → letterboxed 640×640 BGR on the CPU, one ncnn command buffer for all outputs, anchor decode + NMS, boxes mapped back to frame pixels. Per-call timings go to `det_*_ms`. Includes ncnn, so no Vulkan headers |
+| `src/yunet_detector.cpp` | `--detector yunet`: YuNet on ncnn. YUYV → letterboxed 640×640 BGR on the CPU, one ncnn command buffer for all outputs, then `yunetDecode`. Per-call timings go to `det_*_ms`. Includes ncnn, so no Vulkan headers |
+| `include/yunet_decode.h`, `src/yunet_decode.cpp` | YuNet anchor decode + greedy NMS + mapping to frame pixels, without ncnn, so it is unit-tested in every build |
 | `include/mjpeg.h`, `src/mjpeg.cpp` | `MjpegDecoder`: libjpeg-turbo decode to planes, packed to YUYV (4:4:4 / 4:2:2 / 4:2:0 / 4:4:0 / 4:1:1 / grey); a stub when built without libturbojpeg |
-| `include/detector.h`, `src/detector.cpp` | `Detector` interface + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `padAndClip` |
+| `include/detector.h`, `src/detector.cpp` | `Detector` interface (+ `validate()` at start) + `full`, `none`, `static`, `pattern` (oracle); `BoxHold` (temporal hold, IoU matching); `detectOrHideAll` (a detector error hides the whole frame); `padAndClip` |
 | `include/presenter.h`, `src/presenter.cpp` | GLFW window, swapchain, `vkCmdBlitImage` to the swapchain (letterboxed, optional side by side), keys |
-| `src/main.cpp` | CLI, frame loop, CSV + summary |
+| `src/main.cpp` | CLI (option checks, `--unsafe-debug` gate), frame loop, streamed CSV, fixed-memory summary (`Reservoir` in `include/stats.h`) |
 | `src/reference.cpp`, `tests/selftest.cpp` | CPU reference + GPU self-test |
 
 ## One frame
@@ -28,15 +31,17 @@ CPU                                         GPU (one queue)
 source.next()            ── capture_ns
 pipe.acquireSlot(s)      ── wait for slot s's fence; collect its GPU timestamps
 memcpy → staging[s]
-detector.detect() → boxes → BoxHold → padAndClip → boxes SSBO[s]
+detectOrHideAll() → boxes → BoxHold → padAndClip → boxes SSBO[s]
 pipe.record(s)  ───────────────────────────► batch 1: [ts0] copy staging→yuyv [ts1]
                                                        convert → rgba + out   [ts2]
                                                        anonymize (bbox only)  [ts3]
+                                                       [encode out → YUYV, with --output]
 presenter.acquire(s)     ── vkAcquireNextImageKHR
 presenter.recordBlit()   ───────────────────────────► batch 2 (waits acquire semaphore):
 pipe.finish(s)                                         blit raw/out → swapchain, [readback] [ts4]
 pipe.submit(s)           ── one vkQueueSubmit, 2 batches, fence[s], signals render semaphore
 presenter.present()      ── vkQueuePresentKHR
+[with --output] pipe.acquireSlot(s) ── wait for this frame, write its YUYV to the sink
 ```
 
 ### Synchronization choices
@@ -59,17 +64,29 @@ Because the grid is aligned to the image rather than the box, a moving box revea
 
 
 
-## Detector integration (M3, planned)
+## Detector integration (M3)
+
+Today (`--detector yunet`):
 
 ```
-rgba image ──► preprocess compute (resize/letterbox → model input) ──► ncnn::Extractor (Vulkan)
-                                                                          │ small output tensor
-                                                     CPU box decode ◄─────┘
+YUYV frame (CPU) ──► letterbox 640×640 BGR (CPU) ──► ncnn::Extractor (its own VkDevice, or CPU)
+                                                          │ 12 small output tensors
+                                       yunetDecode + NMS ◄┘ (CPU)
                                                           │
-                                                     boxes SSBO ──► anonymize.comp (exists)
+                                       boxes SSBO ──► anonymize.comp
 ```
 
-The open question is whether ObscuraRT can build its pipelines on the `VkDevice` that ncnn creates. That is validated first, with a fallback documented in ROADMAP.md.
+Target: the preprocessing becomes a compute pass on ObscuraRT's RGBA image, on the `VkDevice` that ncnn creates, so the model input never goes through the CPU. Running ObscuraRT's pipelines on ncnn's device is validated headless (`obscura_selftest --ncnn-device N`); the window path is blocked by ncnn's compute-only queue and missing surface extensions (see ROADMAP.md).
+
+## Failure behaviour
+
+ObscuraRT fails closed where it can:
+- a detector that throws on a frame → that whole frame is hidden (`--on-detector-error full`, default) or the run stops (`exit`);
+- configuration that would hide nothing (a `static:` box outside the frame, `pattern` without the test pattern) → error before the first frame;
+- options that show or store raw frames or weaken anonymization → refused without `--unsafe-debug`;
+- a camera that stops delivering frames for 3 s, or an output reader that goes away → the run ends; nothing raw is shown in between.
+
+A detector that runs but **misses** a face is not detectable from inside the pipeline; `--hold`, `--pad` and `--mode fill` reduce the damage, and an accuracy check on labelled data is still open (ROADMAP M3).
 
 ## Non-goals
 

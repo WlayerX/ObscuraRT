@@ -33,14 +33,17 @@ struct GpuTimings {
     double upload_ms = 0;     // staging buffer -> device-local buffer copy
     double convert_ms = 0;    // YUYV -> RGBA compute (writes raw and output image)
     double anonymize_ms = 0;  // anonymize compute (only blocks touching a box)
-    double output_ms = 0;     // blit to swapchain and/or readback copy; with a window this
-                              // includes waiting for the swapchain image to be free
+    double output_ms = 0;     // output encode (--output), blit to swapchain and/or readback
+                              // copy; with a window this includes waiting for the swapchain
+                              // image to be free
     double total_ms = 0;      // first to last timestamp
 };
 
-/// Per-frame GPU work: upload YUYV -> convert to RGBA -> anonymize inside boxes.
+/// Per-frame GPU work: upload YUYV -> convert to RGBA -> anonymize inside boxes
+/// [-> encode the anonymized image back to YUYV for an output sink].
 /// Resources are duplicated per frame in flight so consecutive frames never
-/// share an image. Frame pixels stay on the GPU unless readback is requested.
+/// share an image. Frame pixels stay on the GPU unless readback or the output
+/// encode is requested; the encode reads the anonymized image only.
 class FramePipeline {
 public:
     static constexpr uint32_t kFramesInFlight = 2;
@@ -51,7 +54,11 @@ public:
     /// see bench/results.
     static constexpr uint32_t kSerialMaxBlock = 8;
 
-    FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback);
+    /// `readback`: copy raw and anonymized RGBA to host memory (debug dumps).
+    /// `encode_output`: convert the anonymized image to YUYV in host memory every frame
+    /// (for --output); only the anonymized image is ever encoded.
+    FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback,
+                  bool encode_output = false);
     ~FramePipeline();
     FramePipeline(const FramePipeline&) = delete;
     FramePipeline& operator=(const FramePipeline&) = delete;
@@ -83,6 +90,10 @@ public:
     /// or waitIdle(); only when constructed with readback = true).
     const uint8_t* readback(uint32_t slot) const { return static_cast<const uint8_t*>(slots_[slot].readback.mapped); }
     const uint8_t* readbackRaw(uint32_t slot) const { return static_cast<const uint8_t*>(slots_[slot].readback_raw.mapped); }
+    /// YUYV of the slot's last anonymized output (frameBytes() bytes; valid after
+    /// acquireSlot() of that slot; only when constructed with encode_output = true).
+    const uint8_t* encodedOutput(uint32_t slot) const { return static_cast<const uint8_t*>(slots_[slot].encoded.mapped); }
+    bool encodesOutput() const { return encode_enabled_; }
 
     void waitIdle();
     bool timestampsSupported() const { return timestamps_; }
@@ -98,8 +109,10 @@ private:
         Image out;            // anonymized frame
         Buffer readback;      // optional host copy of `out`
         Buffer readback_raw;  // optional host copy of `rgba`
+        Buffer encoded;       // optional host-visible YUYV of `out` (output sink)
         VkDescriptorSet convert_set = VK_NULL_HANDLE;
         VkDescriptorSet anon_set = VK_NULL_HANDLE;
+        VkDescriptorSet encode_set = VK_NULL_HANDLE;
         VkCommandBuffer cmd = VK_NULL_HANDLE;      // processing
         VkCommandBuffer out_cmd = VK_NULL_HANDLE;  // output: blit / readback
         VkFence fence = VK_NULL_HANDLE;
@@ -110,12 +123,14 @@ private:
     const VulkanContext& ctx_;
     uint32_t width_, height_;
     bool readback_enabled_;
+    bool encode_enabled_;
     bool timestamps_ = false;
     std::array<Slot, kFramesInFlight> slots_{};
 
-    VkDescriptorSetLayout convert_dsl_ = VK_NULL_HANDLE, anon_dsl_ = VK_NULL_HANDLE;
-    VkPipelineLayout convert_layout_ = VK_NULL_HANDLE, anon_layout_ = VK_NULL_HANDLE;
-    VkPipeline convert_pipe_ = VK_NULL_HANDLE, anon_pipe_ = VK_NULL_HANDLE, anon_serial_pipe_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout convert_dsl_ = VK_NULL_HANDLE, anon_dsl_ = VK_NULL_HANDLE, encode_dsl_ = VK_NULL_HANDLE;
+    VkPipelineLayout convert_layout_ = VK_NULL_HANDLE, anon_layout_ = VK_NULL_HANDLE, encode_layout_ = VK_NULL_HANDLE;
+    VkPipeline convert_pipe_ = VK_NULL_HANDLE, anon_pipe_ = VK_NULL_HANDLE, anon_serial_pipe_ = VK_NULL_HANDLE,
+               encode_pipe_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;
 

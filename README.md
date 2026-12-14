@@ -6,13 +6,13 @@
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
 
-ObscuraRT takes a camera feed, hides the sensitive regions of each frame on the GPU, and only then shows the frame, so raw pixels never have to leave the device. The motivation is privacy by design for camera systems that fall under KVKK/GDPR. ObscuraRT does not make a system compliant. Compliance is a legal assessment, not a software feature.
+ObscuraRT takes a camera feed, hides the sensitive regions of each frame on the GPU, and only then shows the frame or hands it on (to a file, a pipe or a virtual camera), so raw pixels never have to leave the device. The motivation is privacy by design for camera systems that fall under KVKK/GDPR. ObscuraRT does not make a system compliant. Compliance is a legal assessment, not a software feature.
 
-> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam (YUYV or MJPEG), raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window, and per-stage GPU timings go to a CSV. **Face detection works as a first version**: YuNet on ncnn (Vulkan or CPU) finds faces and only those boxes are hidden. It is optional (ncnn and the model are fetched by scripts), slower than it should be, and checked live with one person so far, not on a benchmark. Without it, ObscuraRT hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. The status table below is the source of truth; if any other file disagrees, the table wins.
+> **Status (December 2026):** the GPU pipeline runs end to end. V4L2 webcam (YUYV or MJPEG), raw-file or test-pattern input is uploaded, converted from YUYV to RGBA, and pixelated or filled inside rectangles on Vulkan compute. The result is shown in a window and/or sent to an output sink (raw file, stdout into ffmpeg, or a v4l2loopback virtual camera), and per-stage GPU timings go to a CSV. **Face detection works as a first version**: YuNet on ncnn (Vulkan or CPU) finds faces and only those boxes are hidden. It is optional (ncnn and the model are fetched by scripts), slower than it should be, and checked live with one person so far, not on a benchmark. Without it, ObscuraRT hides the whole frame, fixed rectangles, or the test pattern's own subject rectangles. Options that show or store raw frames, or weaken anonymization, are refused unless `--unsafe-debug` is given, and a detector that fails on a frame makes ObscuraRT hide that whole frame. The status table below is the source of truth; if any other file disagrees, the table wins.
 
 ## Status
 
-Checked against the code on this branch on 4 Dec 2026.
+Checked against the code on this branch on 14 Dec 2026.
 
 | Area | State | Where / notes |
 |---|---|---|
@@ -22,13 +22,17 @@ Checked against the code on this branch on 4 Dec 2026.
 | Region anonymization: pixelate (block average) / solid fill inside boxes | **Working, tested** | `shaders/anonymize.comp` (one workgroup per block) and `anonymize_serial.comp` (≤ 8 px blocks), picked by block size; only the boxes' bounding rectangle is dispatched. Pixels outside boxes are bit-identical to the input. |
 | Box hold (`--hold N`): keep a box N frames after the detector loses it | **Working, unit-tested** | `BoxHold` in `src/detector.cpp`; becomes useful once a model can miss frames |
 | Per-stage GPU timestamps → CSV, run summary (mean / p50 / p95 / p99) | **Working** | `vkCmdWriteTimestamp`; see [docs/MEASUREMENT.md](docs/MEASUREMENT.md) |
-| Window: GLFW + swapchain, blit, side-by-side debug view, box outlines | **Working** | `src/presenter.cpp` |
+| Window: GLFW + swapchain, blit, side-by-side debug view (`--unsafe-debug`), box outlines | **Working** | `src/presenter.cpp` |
+| Output sinks (`--output`): raw YUYV file, stdout (`file:-`, e.g. into ffmpeg), v4l2loopback virtual camera | **Working: file and stdout tested; v4l2loopback written, not yet tried on a device** | `src/frame_sink.cpp`, `shaders/rgba_to_yuyv.comp`. The GPU converts the **anonymized** image back to YUYV (BT.601 limited range, checked against a CPU reference); the raw image is never encoded. The frame is handed over as soon as its GPU work is done, so the sink adds no frames of latency. A reader that closes the pipe ends the run cleanly. |
+| Safe defaults (`--unsafe-debug`) | **Working, CI-checked** | Without `--unsafe-debug`: `--side-by-side`, `--dump-raw`, `--record`, `--detector none` and pixelation blocks below 8 px are refused, and the Space/S window keys do nothing. Always: `--pad` must be ≥ 0, `--block` 1–256, `--fill` 0–255, and a `static:` box outside the frame is an error instead of hiding nothing. |
+| Fail-closed detection (`--on-detector-error full\|exit`) | **Working, unit-tested** | If the detector throws on a frame, that whole frame is hidden (default) or the run stops; counted in the `det_error` CSV column. |
+| Bounded memory for long runs | **Working** | CSV rows are streamed as they complete; the exit summary uses a fixed-size sample (exact up to 131 072 frames). 200 000 frames: peak RSS 101 MB vs 91 MB for 2 000. |
 | V4L2 webcam input (mmap streaming, driver timestamps) | **Working: YUYV, and MJPEG decoded on the CPU** | `src/frame_source.cpp`, `src/mjpeg.cpp`. MJPEG is decoded with libjpeg-turbo to YUYV, so the GPU path is the same; the decode is timed as its own column. Picked automatically when the camera has no YUYV mode at the requested size (`--pixfmt` overrides). Needs `libturbojpeg0-dev` at build time; without it the build still works, YUYV only. |
-| Raw YUYV file replay / recording (`--input file:`, `--record`), replay pacing (`--fps`) | **Working** | for benchmarks that must not depend on the camera |
-| GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml` |
+| Raw YUYV file replay / recording (`--input file:`, `--record` with `--unsafe-debug`), replay pacing (`--fps`) | **Working** | for benchmarks that must not depend on the camera; `--record` stores raw frames |
+| GPU self-test vs CPU reference (runs on lavapipe in CI) | **Working** | `tests/selftest.cpp`, `.github/workflows/ci.yml`. CI runs it with validation layers (an error fails it), again under ASan + UBSan, and builds the ncnn/YuNet backend in a third job. YuNet's box decode + NMS (`src/yunet_decode.cpp`) is unit-tested without ncnn. |
 | Face detection: YuNet on ncnn (`--detector yunet`) | **Working, first version (M3)** | `src/yunet_detector.cpp`. Optional: `tools/build_ncnn.sh` + `tools/get_yunet.sh`. The converted model matches onnxruntime within 1e-4 (fp32). Live: one face found in every frame, and no false box on 300 test-pattern frames (see below). **Not an accuracy benchmark.** Preprocessing is on the CPU and ncnn runs on its own `VkDevice`; sharing ObscuraRT's device works headless in the self-test (`--ncnn-device N`) but is not used by the app yet. |
 | Person detection (YOLO26n, AGPL) | Planned, optional | |
-| Video file output | Planned | |
+| Encoded video file output (H.264, …) | Planned | until then, pipe `--output file:-` into ffmpeg (see Run) |
 | Raspberry Pi 5 (V3DV) results | **Not measured yet** | |
 | Windows / macOS | Not supported | Linux-only (V4L2) |
 
@@ -114,7 +118,7 @@ Shaders are compiled to SPIR-V by CMake and embedded in the binary. There are no
 
 ```bash
 ./build/obscura_rt                                        # test pattern in a window, subjects pixelated
-./build/obscura_rt --side-by-side --outline               # raw | anonymized, with boxes drawn
+./build/obscura_rt --unsafe-debug --side-by-side --outline  # raw | anonymized, with boxes drawn (debug only)
 ./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 # webcam, whole frame hidden (no model needed)
 ./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 --detector yunet --hold 3 --pad 16 --outline  # faces only (ncnn)
 ./build/obscura_rt --input v4l2:/dev/video0 --res 640x480 --detector static:200,100,240,280 --mode fill
@@ -124,9 +128,22 @@ Shaders are compiled to SPIR-V by CMake and embedded in the binary. There are no
 python3 tools/summarize.py run.csv
 ```
 
-Window keys: **Space** anonymization on/off, **M** pixelate/fill, **+/-** block size, **B** box outlines, **S** side-by-side, **Q/Esc** quit. `--help` lists every option.
+Sending the anonymized video on (only anonymized frames ever leave the GPU):
 
-> The side-by-side view and `--dump-raw` show unanonymized frames. Use them only for local debugging, and only with people who agreed to be filmed.
+```bash
+# a virtual camera that other programs (browser, OBS, video calls) can open
+sudo modprobe v4l2loopback video_nr=10 card_label="ObscuraRT" exclusive_caps=1
+./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 --detector yunet --hold 3 --pad 16 \
+                   --headless --frames 0 --output v4l2:/dev/video10
+
+# an H.264 file via ffmpeg (logs go to stderr when the frames use stdout)
+./build/obscura_rt --input v4l2:/dev/video0 --res 1280x720 --headless --frames 0 --output file:- |
+  ffmpeg -f rawvideo -pix_fmt yuyv422 -s 1280x720 -r 30 -i - -c:v libx264 -pix_fmt yuv420p out.mp4
+```
+
+Window keys: **M** pixelate/fill, **+/-** block size (not below 8 px), **B** box outlines, **Q/Esc** quit; with `--unsafe-debug` also **Space** anonymization on/off and **S** side-by-side. `--help` lists every option.
+
+> `--side-by-side`, `--dump-raw`, `--record` and the Space/S keys show or store unanonymized frames, so they need `--unsafe-debug`. Use them only for local debugging, and only with people who agreed to be filmed.
 
 ## How it works
 
@@ -135,23 +152,27 @@ flowchart LR
     CAM["USB webcam / raw file / test pattern"] --> CAP["capture<br/>(V4L2 mmap, YUYV)"]
     subgraph CPU
         CAP --> STG["memcpy → staging buffer<br/>(host-visible)"]
-        DET["Detector<br/>(full / static / pattern;<br/>ncnn planned)"]
+        DET["Detector<br/>(full / static / pattern,<br/>or YuNet on ncnn)"]
+        SINK["output sink<br/>(file / pipe / v4l2loopback)"]
     end
     subgraph GPU["GPU · one VkDevice · one queue"]
         BUF["YUYV buffer<br/>(device-local)"]
         CONV["compute: YUYV → RGBA"]
         ANO["compute: pixelate / fill<br/>inside boxes"]
         OUT["blit → swapchain<br/>vkQueuePresentKHR"]
+        ENC["compute: anonymized RGBA → YUYV<br/>(only with --output)"]
         BUF --> CONV --> ANO --> OUT
+        ANO --> ENC
     end
     STG -->|"vkCmdCopyBuffer"| BUF
     DET -->|"box list (SSBO)"| ANO
+    ENC -->|"host-visible buffer"| SINK
 ```
 
 - **Two frames in flight.** Every per-frame resource (staging, images, descriptor sets, command buffers, timestamp queries) is duplicated per slot, so frame N+1 is prepared while frame N runs on the GPU.
 - **Processing and output are separate batches** in one `vkQueueSubmit`. Waiting for a swapchain image therefore never shows up as "upload" time.
 - **The anonymize pass touches only blocks that intersect a box.** The convert pass writes the frame to both the raw and the output image. Anonymize then dispatches only over the boxes' bounding rectangle, and each image-aligned block is averaged (one workgroup, shared-memory reduction) or filled. The cost follows the hidden area, and blocks don't "swim" as a box moves.
-- **Pixels stay on the GPU** after upload. Nothing is read back unless you ask for `--dump`.
+- **Pixels stay on the GPU** after upload. Nothing is read back unless you ask for `--dump`, or for `--output`, which reads back only the anonymized frame.
 
 More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/MEASUREMENT.md](docs/MEASUREMENT.md).
 
@@ -163,11 +184,12 @@ More detail: [ARCHITECTURE.md](ARCHITECTURE.md). Measurement definitions: [docs/
 | Staging copy | CPU | `memcpy` into a mapped Vulkan buffer |
 | Upload | GPU (copy engine path) | `vkCmdCopyBuffer` |
 | YUYV → RGBA | GPU | Vulkan compute (ObscuraRT shader) |
-| Detection | CPU today (trivial); GPU planned | ncnn Vulkan backend (planned, not in the repo) |
+| Detection | CPU (rule-based), or YuNet on ncnn (GPU or CPU; preprocessing on the CPU) | ncnn Vulkan backend on its own `VkDevice` |
+| Output encode (`--output`) | GPU, then CPU `write()` | Vulkan compute (ObscuraRT shader) into a host-visible buffer |
 | Anonymize inside boxes | GPU | Vulkan compute (ObscuraRT shader) |
 | Display | GPU | `vkCmdBlitImage` + swapchain (GLFW window) |
 
-"Vulkan compute pipeline, no CUDA dependency" is accurate. "Pure Vulkan" is not: capture is V4L2 on the CPU, and inference will use ncnn.
+"Vulkan compute pipeline, no CUDA dependency" is accurate. "Pure Vulkan" is not: capture is V4L2 on the CPU, and inference uses ncnn.
 
 ### Why Vulkan compute
 

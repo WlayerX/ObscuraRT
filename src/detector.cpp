@@ -24,6 +24,7 @@ class NoneDetector : public Detector {
 public:
     std::string name() const override { return "none"; }
     void detect(const FrameInfo&, std::vector<Box>& out) override { out.clear(); }
+    bool hidesNothing() const override { return true; }
 };
 
 class PatternOracle : public Detector {
@@ -33,6 +34,9 @@ public:
         if (!f.ground_truth) throw std::runtime_error("--detector pattern needs --input test");
         out = *f.ground_truth;
     }
+    void validate(uint32_t, uint32_t, bool has_ground_truth) const override {
+        if (!has_ground_truth) throw std::runtime_error("--detector pattern needs --input test");
+    }
 };
 
 class StaticDetector : public Detector {
@@ -40,6 +44,14 @@ public:
     explicit StaticDetector(std::vector<Box> boxes) : boxes_(std::move(boxes)) {}
     std::string name() const override { return "static(" + std::to_string(boxes_.size()) + ")"; }
     void detect(const FrameInfo&, std::vector<Box>& out) override { out = boxes_; }
+    void validate(uint32_t w, uint32_t h, bool) const override {
+        for (const Box& b : boxes_)
+            if (b.x0 >= int32_t(w) || b.y0 >= int32_t(h) || b.x1 <= 0 || b.y1 <= 0)
+                throw std::runtime_error("static box " + std::to_string(b.x0) + "," + std::to_string(b.y0) + "," +
+                                         std::to_string(b.x1 - b.x0) + "," + std::to_string(b.y1 - b.y0) +
+                                         " lies outside the " + std::to_string(w) + "x" + std::to_string(h) +
+                                         " frame and would hide nothing");
+    }
 
 private:
     std::vector<Box> boxes_;
@@ -62,7 +74,8 @@ std::unique_ptr<Detector> makeDetector(const std::string& spec) {
             int x, y, w, h;
             char c1, c2, c3;
             std::stringstream ss(item);
-            if (!(ss >> x >> c1 >> y >> c2 >> w >> c3 >> h) || c1 != ',' || c2 != ',' || c3 != ',' || w <= 0 || h <= 0)
+            if (!(ss >> x >> c1 >> y >> c2 >> w >> c3 >> h) || c1 != ',' || c2 != ',' || c3 != ',' || w <= 0 ||
+                h <= 0 || !(ss >> std::ws).eof())
                 throw std::runtime_error("bad box '" + item + "' (expected x,y,w,h)");
             boxes.push_back(Box{x, y, x + w, y + h});
         }
@@ -101,6 +114,21 @@ void BoxHold::apply(std::vector<Box>& boxes) {
         }
     for (size_t i = 0; i < detected; ++i) next.push_back({boxes[i], 0});  // fresh detections
     held_ = std::move(next);
+}
+
+bool detectOrHideAll(Detector& detector, const FrameInfo& frame, BoxHold& hold, std::vector<Box>& out,
+                     std::string& error) {
+    try {
+        detector.detect(frame, out);
+        hold.apply(out);
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+    } catch (...) {
+        error = "unknown error";
+    }
+    out.assign(1, Box{0, 0, int32_t(frame.width), int32_t(frame.height)});
+    return false;
 }
 
 void padAndClip(std::vector<Box>& boxes, int32_t pad, uint32_t width, uint32_t height) {

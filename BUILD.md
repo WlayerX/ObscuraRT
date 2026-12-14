@@ -36,7 +36,7 @@ For face detection, fetch and convert the YuNet model (OpenCV Zoo, MIT; download
 tools/get_yunet.sh                       # models/yunet/yunet.ncnn.{param,bin}, git-ignored
 ```
 
-`--ncnn-device N` uses ncnn's GPU numbering, which can differ from `--device`: ncnn skips CPU devices such as llvmpipe. Without ncnn the build is unchanged; there is simply no detector backend yet.
+`--ncnn-device N` uses ncnn's GPU numbering, which can differ from `--device`: ncnn skips CPU devices such as llvmpipe. Without ncnn the build is unchanged, except that `--detector yunet` reports that it needs ncnn. `tools/build_ncnn.sh` checks that the release tag still points at the commit it was pinned to, and `tools/get_yunet.sh` checks the SHA-256 of both the model and the pnnx converter before using them.
 
 OpenCV and GLM were dependencies of earlier versions and are no longer needed.
 
@@ -48,7 +48,7 @@ cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
 ```
 
-`obscura_selftest` runs the GPU pipeline on random frames and compares the results with a CPU reference. It checks YUYV→RGBA within ±1 per channel, the anonymize output, that fill covers every box pixel, and that pixels outside boxes are unchanged. Use `--device N` to pick a GPU, and `--validation` for validation layers. With ncnn built in, `--ncnn-device N` runs the same checks on ncnn's `VkDevice` and one of its compute queues, then runs a small network through ncnn on that device and compares it with ncnn on the CPU (validation layers there: `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, since ncnn creates the instance).
+`obscura_selftest` runs the GPU pipeline on random frames and compares the results with a CPU reference. It checks YUYV→RGBA within ±1 per channel, the anonymize output, that fill covers every box pixel, that pixels outside boxes are unchanged, and that the `--output` encode (anonymized RGBA → YUYV) matches its CPU reference. It also unit-tests YuNet's box decode and NMS, the box hold, fail-closed detector errors and the summary statistics. Use `--device N` to pick a GPU, and `--validation` for validation layers (any validation error then fails the test; install `vulkan-validationlayers`). With ncnn built in, `--ncnn-device N` runs the same checks on ncnn's `VkDevice` and one of its compute queues, then runs a small network through ncnn on that device and compares it with ncnn on the CPU (validation layers there: `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`, since ncnn creates the instance).
 
 Tested on Ubuntu 25.10 with:
 - NVIDIA GeForce RTX 4060 Laptop GPU, driver 580.196.11
@@ -61,11 +61,14 @@ Tested on Ubuntu 25.10 with:
 |---|---|---|
 | `OBSCURA_BUILD_TESTS` | `ON` | build `obscura_selftest` and register it with CTest |
 | `OBSCURA_WITH_NCNN` | `ON` | use ncnn if found (`third_party/ncnn-install` or `ncnn_DIR`); off = never |
+| `OBSCURA_SANITIZE` | `OFF` | build with AddressSanitizer + UndefinedBehaviorSanitizer (use with `-DCMAKE_BUILD_TYPE=Debug`; run with `ASAN_OPTIONS=detect_leaks=0`, since Mesa keeps allocations until exit) |
 | `CMAKE_BUILD_TYPE` | `Release` | |
 
 ## Troubleshooting
 
 - **`glfwInit failed`**: there is no display. Use `--headless`.
+- **`... needs --unsafe-debug`**: the option shows or stores raw frames, or weakens anonymization (see `--help`). Add `--unsafe-debug` only for local debugging.
+- **`--output v4l2:...: not a video output device`**: load v4l2loopback first (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`) and point `--output` at the device it created, not at the camera.
 - **`no suitable Vulkan device`**: run `vulkaninfo --summary`, then try `--device N` (see `--list-devices`).
 - **The camera cannot deliver the requested size**: it probably offers that size only as MJPEG, and the build has no libturbojpeg. CMake prints `MJPEG input: enabled` or `disabled`; install `libturbojpeg0-dev` and re-run cmake. `obscura_rt --list-formats /dev/video0` shows every format and whether it is supported.
 - **`--validation` prints "not installed"**: install `vulkan-validationlayers`.

@@ -19,4 +19,8 @@ void cpuYuyvToRgba(const uint8_t* yuyv, uint32_t w, uint32_t h, std::vector<uint
 void cpuAnonymize(const std::vector<uint8_t>& src, uint32_t w, uint32_t h, const std::vector<Box>& boxes,
                   const AnonParams& params, std::vector<uint8_t>& dst);
 
+/// RGBA8 -> YUYV with the same BT.601 limited-range formula as rgba_to_yuyv.comp
+/// (chroma of a pixel pair = average of the two pixels).
+void cpuRgbaToYuyv(const uint8_t* rgba, uint32_t w, uint32_t h, std::vector<uint8_t>& yuyv);
+
 }  // namespace obscura

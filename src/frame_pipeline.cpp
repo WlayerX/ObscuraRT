@@ -22,6 +22,9 @@ const uint32_t kAnonymizeSpv[] = {
 const uint32_t kAnonymizeSerialSpv[] = {
 #include "anonymize_serial.comp.spv.inc"
 };
+const uint32_t kEncodeSpv[] = {
+#include "rgba_to_yuyv.comp.spv.inc"
+};
 
 struct ConvertPC {
     uint32_t width, height;
@@ -48,8 +51,9 @@ uint32_t divUp(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
 
 }  // namespace
 
-FramePipeline::FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback)
-    : ctx_(ctx), width_(width), height_(height), readback_enabled_(readback) {
+FramePipeline::FramePipeline(const VulkanContext& ctx, uint32_t width, uint32_t height, bool readback,
+                             bool encode_output)
+    : ctx_(ctx), width_(width), height_(height), readback_enabled_(readback), encode_enabled_(encode_output) {
     if (width_ == 0 || height_ == 0 || (width_ & 1u))
         throw std::runtime_error("frame width must be even and non-zero (YUYV packs pixel pairs)");
 
@@ -93,6 +97,7 @@ FramePipeline::~FramePipeline() {
         ctx_.destroyBuffer(s.boxes);
         ctx_.destroyBuffer(s.readback);
         ctx_.destroyBuffer(s.readback_raw);
+        ctx_.destroyBuffer(s.encoded);
         ctx_.destroyImage(s.rgba);
         ctx_.destroyImage(s.out);
         if (s.fence) vkDestroyFence(dev, s.fence, nullptr);
@@ -104,10 +109,13 @@ FramePipeline::~FramePipeline() {
     vkDestroyPipeline(dev, convert_pipe_, nullptr);
     vkDestroyPipeline(dev, anon_pipe_, nullptr);
     vkDestroyPipeline(dev, anon_serial_pipe_, nullptr);
+    vkDestroyPipeline(dev, encode_pipe_, nullptr);
     vkDestroyPipelineLayout(dev, convert_layout_, nullptr);
     vkDestroyPipelineLayout(dev, anon_layout_, nullptr);
+    vkDestroyPipelineLayout(dev, encode_layout_, nullptr);
     vkDestroyDescriptorSetLayout(dev, convert_dsl_, nullptr);
     vkDestroyDescriptorSetLayout(dev, anon_dsl_, nullptr);
+    vkDestroyDescriptorSetLayout(dev, encode_dsl_, nullptr);
 }
 
 void FramePipeline::createPipelines() {
@@ -135,6 +143,7 @@ void FramePipeline::createPipelines() {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
     anon_dsl_ = makeDsl(
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
+    encode_dsl_ = makeDsl({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER});
 
     auto makeLayout = [&](VkDescriptorSetLayout dsl, uint32_t pc_size) {
         VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_size};
@@ -149,6 +158,7 @@ void FramePipeline::createPipelines() {
     };
     convert_layout_ = makeLayout(convert_dsl_, sizeof(ConvertPC));
     anon_layout_ = makeLayout(anon_dsl_, sizeof(AnonPC));
+    encode_layout_ = makeLayout(encode_dsl_, sizeof(ConvertPC));
 
     auto makePipeline = [&](const uint32_t* spv, size_t bytes, VkPipelineLayout layout) {
         VkShaderModule mod = ctx_.createShaderModule(spv, bytes);
@@ -166,13 +176,14 @@ void FramePipeline::createPipelines() {
     convert_pipe_ = makePipeline(kConvertSpv, sizeof(kConvertSpv), convert_layout_);
     anon_pipe_ = makePipeline(kAnonymizeSpv, sizeof(kAnonymizeSpv), anon_layout_);
     anon_serial_pipe_ = makePipeline(kAnonymizeSerialSpv, sizeof(kAnonymizeSerialSpv), anon_layout_);
+    if (encode_enabled_) encode_pipe_ = makePipeline(kEncodeSpv, sizeof(kEncodeSpv), encode_layout_);
 
     VkDescriptorPoolSize sizes[] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * kFramesInFlight},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 * kFramesInFlight},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 * kFramesInFlight},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * kFramesInFlight},
     };
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pci.maxSets = 2 * kFramesInFlight;
+    pci.maxSets = 3 * kFramesInFlight;
     pci.poolSizeCount = 2;
     pci.pPoolSizes = sizes;
     VK_CHECK(vkCreateDescriptorPool(dev, &pci, nullptr, &pool_));
@@ -194,6 +205,8 @@ void FramePipeline::createSlot(uint32_t i) {
         s.readback = ctx_.createBuffer(rgba_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
         s.readback_raw = ctx_.createBuffer(rgba_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, true);
     }
+    if (encode_enabled_)  // written by the encode shader, read by the CPU: host-visible, cached if possible
+        s.encoded = ctx_.createBuffer(yuyv_bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, true);
 
     VkDescriptorSetLayout layouts[] = {convert_dsl_, anon_dsl_};
     VkDescriptorSet sets[2];
@@ -230,6 +243,20 @@ void FramePipeline::createSlot(uint32_t i) {
         write(s.anon_set, 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &box_info, nullptr),
     };
     vkUpdateDescriptorSets(dev, uint32_t(std::size(writes)), writes, 0, nullptr);
+
+    if (encode_enabled_) {
+        VkDescriptorSetAllocateInfo eai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        eai.descriptorPool = pool_;
+        eai.descriptorSetCount = 1;
+        eai.pSetLayouts = &encode_dsl_;
+        VK_CHECK(vkAllocateDescriptorSets(dev, &eai, &s.encode_set));
+        VkDescriptorBufferInfo enc_info{s.encoded.buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet ew[] = {
+            write(s.encode_set, 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, nullptr, &out_info),  // anonymized image only
+            write(s.encode_set, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, &enc_info, nullptr),
+        };
+        vkUpdateDescriptorSets(dev, uint32_t(std::size(ew)), ew, 0, nullptr);
+    }
 
     VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     cai.commandPool = ctx_.commandPool();
@@ -365,6 +392,20 @@ VkCommandBuffer FramePipeline::record(uint32_t slot, uint64_t frame_id, const st
         }
     }
     if (timestamps_) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queries_, q0 + 3);
+
+    // 4. Optional: anonymized image -> YUYV in host memory for the output sink. It runs in
+    //    the processing batch, so it never waits for the swapchain; timed as "output".
+    if (encode_enabled_) {
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, encode_pipe_);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, encode_layout_, 0, 1, &s.encode_set, 0,
+                                nullptr);
+        vkCmdPushConstants(cmd, encode_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof cpc, &cpc);
+        vkCmdDispatch(cmd, divUp(width_ / 2, 16), divUp(height_, 16), 1);
+        memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                      VK_ACCESS_HOST_READ_BIT);
+    }
 
     // Make `out` (and `rgba`) readable by whatever is recorded next (blit / readback).
     memoryBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,

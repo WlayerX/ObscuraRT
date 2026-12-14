@@ -9,6 +9,9 @@
 set -euo pipefail
 
 TAG="${NCNN_TAG:-20261020}"
+# Commit the pinned tag pointed to on 14 Dec 2026; a moved tag stops the build.
+# Set NCNN_COMMIT= (empty) together with NCNN_TAG to build another release.
+COMMIT="${NCNN_COMMIT-7e36d25cb153092ba87a60530455c7376fedf452}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/third_party/ncnn"
 BUILD="$ROOT/third_party/ncnn-build"
@@ -16,6 +19,10 @@ PREFIX="$ROOT/third_party/ncnn-install"
 
 if [ ! -d "$SRC/.git" ]; then
   git clone --depth 1 --branch "$TAG" https://github.com/Tencent/ncnn.git "$SRC"
+fi
+if [ -n "$COMMIT" ] && [ "$(git -C "$SRC" rev-parse HEAD)" != "$COMMIT" ]; then
+  echo "ncnn $TAG is at $(git -C "$SRC" rev-parse HEAD), expected $COMMIT; refusing to build" >&2
+  exit 1
 fi
 git -C "$SRC" submodule update --init --depth 1 glslang
 

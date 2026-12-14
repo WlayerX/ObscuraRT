@@ -8,7 +8,9 @@
 #include "mjpeg.h"
 #include "ncnn_device.h"
 #include "reference.h"
+#include "stats.h"
 #include "vulkan_context.h"
+#include "yunet_decode.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -106,6 +108,119 @@ void testCase(const VulkanContext& ctx, const char* name, uint32_t w, uint32_t h
     check((n + ": pixels outside boxes unchanged").c_str(), touched == 0, std::to_string(touched) + " changed");
 }
 
+/// Output encode: the YUYV handed to --output sinks is the anonymized image (never the
+/// raw one), converted with the same formula as cpuRgbaToYuyv().
+void testEncode(const VulkanContext& ctx, const char* name, uint32_t w, uint32_t h, std::vector<Box> boxes,
+                const AnonParams& p, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::vector<uint8_t> yuyv(size_t(w) * h * 2);
+    for (auto& b : yuyv) b = uint8_t(rng());
+    padAndClip(boxes, 0, w, h);
+    FramePipeline pipe(ctx, w, h, true, true);
+    pipe.acquireSlot(0);
+    std::memcpy(pipe.staging(0), yuyv.data(), yuyv.size());
+    pipe.record(0, 0, boxes, p);
+    pipe.finish(0);
+    pipe.submit(0);
+    pipe.waitIdle();
+    pipe.acquireSlot(0);
+    std::vector<uint8_t> ref;
+    cpuRgbaToYuyv(pipe.readback(0), w, h, ref);
+    const uint8_t* enc = pipe.encodedOutput(0);
+    int max = 0;
+    size_t bad = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const int d = std::abs(int(enc[i]) - int(ref[i]));
+        max = std::max(max, d);
+        bad += d > 1;
+    }
+    check((std::string(name) + ": encode matches the CPU reference").c_str(), bad == 0,
+          "max diff " + std::to_string(max) + ", bytes > 1: " + std::to_string(bad));
+    if (p.enabled && p.mode == AnonMode::Fill) {
+        // Every pixel pair fully inside a box must encode to the fill colour, not the input.
+        std::vector<uint8_t> fill_rgba(8);
+        for (int k = 0; k < 2; ++k) {
+            for (int c = 0; c < 3; ++c) fill_rgba[k * 4 + c] = uint8_t(std::lround(p.fill[c] * 255.0f));
+            fill_rgba[k * 4 + 3] = 255;
+        }
+        std::vector<uint8_t> fill_yuyv;
+        cpuRgbaToYuyv(fill_rgba.data(), 2, 1, fill_yuyv);
+        size_t leaks = 0;
+        for (const Box& b : boxes)
+            for (int y = b.y0; y < b.y1; ++y)
+                for (int x = (b.x0 + 1) & ~1; x + 1 < b.x1; x += 2)
+                    for (int c = 0; c < 4; ++c)
+                        leaks += std::abs(int(enc[(size_t(y) * w + x) * 2 + c]) - int(fill_yuyv[c])) > 1;
+        check((std::string(name) + ": encoded boxes hold only the fill colour").c_str(), leaks == 0,
+              std::to_string(leaks) + " leaks");
+    }
+}
+
+/// YuNet decode + NMS on hand-made output tensors (no ncnn needed).
+void testYunetDecode() {
+    const int in = 64;  // small square input: strides 8/16/32 give 8x8, 4x4, 2x2 anchors
+    const int strides[3] = {8, 16, 32};
+    std::vector<float> cls[3], obj[3], bbox[3];
+    for (int s = 0; s < 3; ++s) {
+        const size_t n = size_t(in / strides[s]) * size_t(in / strides[s]);
+        cls[s].assign(n, 0.f);
+        obj[s].assign(n, 0.f);
+        bbox[s].assign(n * 4, 0.f);
+    }
+    // A confident face at stride 8, cell (row 2, col 3), centre offset (0.5, 0.5), size 2x3 cells.
+    auto put = [&](int s, int r, int c, float score, float dx, float dy, float lw, float lh) {
+        const int cols = in / strides[s];
+        const size_t i = size_t(r) * cols + c;
+        cls[s][i] = score;
+        obj[s][i] = score;
+        bbox[s][i * 4 + 0] = dx;
+        bbox[s][i * 4 + 1] = dy;
+        bbox[s][i * 4 + 2] = lw;
+        bbox[s][i * 4 + 3] = lh;
+    };
+    put(0, 2, 3, 0.9f, 0.5f, 0.5f, std::log(2.f), std::log(3.f));
+    // The same face, slightly weaker, at stride 16 (overlaps: NMS must drop it).
+    put(1, 1, 1, 0.8f, 0.75f, 0.25f, std::log(1.f), std::log(1.5f));
+    // A second face far away, and one below the score threshold.
+    put(0, 6, 6, 0.7f, 0.5f, 0.5f, 0.f, 0.f);
+    put(0, 0, 7, 0.5f, 0.5f, 0.5f, 0.f, 0.f);  // sqrt(0.5*0.5)=0.5 < 0.6
+
+    YunetLevel levels[3];
+    for (int s = 0; s < 3; ++s) levels[s] = {strides[s], cls[s].data(), obj[s].data(), bbox[s].data(), cls[s].size()};
+    YunetDecodeParams p;
+    p.input = in;
+    p.scale = 0.5f;  // the frame is twice the model input
+    p.frame_width = 128;
+    p.frame_height = 100;
+    p.score = 0.6f;
+    p.nms = 0.3f;
+    std::vector<Box> out;
+    yunetDecode(levels, 3, p, out);
+    // Face 1 in model pixels: centre (28, 20), 16 x 24 -> [20, 8, 36, 32] -> frame x2.
+    bool ok = out.size() == 2 && out[0].x0 == 40 && out[0].y0 == 16 && out[0].x1 == 72 && out[0].y1 == 64 &&
+              std::abs(out[0].score - 0.9f) < 1e-5f;
+    // Face 2: centre (52, 52), 8 x 8 -> [48, 48, 56, 56] -> [96, 96, 112, 112] clipped to height 100.
+    ok = ok && out[1].x0 == 96 && out[1].y0 == 96 && out[1].x1 == 112 && out[1].y1 == 100;
+    check("yunet decode: boxes, scores, NMS, threshold, scale and clipping", ok,
+          std::to_string(out.size()) + " boxes");
+
+    put(0, 6, 6, 0.7f, 0.5f, 0.5f, 1e9f, 0.f);  // overflowing size must not produce garbage
+    put(1, 1, 1, 0.f, 0.f, 0.f, 0.f, 0.f);
+    yunetDecode(levels, 3, p, out);
+    ok = out.size() == 1 && out[0].x0 == 40;
+    check("yunet decode skips non-finite boxes", ok, std::to_string(out.size()) + " boxes");
+
+    YunetLevel bad = levels[0];
+    bad.count = 7;
+    bool threw = false;
+    try {
+        yunetDecode(&bad, 1, p, out);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    check("yunet decode rejects a wrongly sized output", threw);
+}
+
 /// Outline-only debug view: border pixels turn green, everything else is untouched.
 void testOutline(const VulkanContext& ctx, const char* name, const AnonParams& p) {
     const uint32_t w = 120, h = 80;
@@ -195,6 +310,72 @@ int main(int argc, char** argv) {
             testOutline(ctx, (k + "outline only").c_str(), outline_only);
         }
 
+        // Output encode for --output sinks, both kernels' worth of anonymize cases.
+        {
+            AnonParams pix;
+            AnonParams fill;
+            fill.mode = AnonMode::Fill;
+            fill.fill = {0.9f, 0.1f, 0.3f};
+            AnonParams off;
+            off.enabled = false;
+            testEncode(ctx, "encode passthrough 96x64", 96, 64, {}, off, 11);
+            testEncode(ctx, "encode pixelate 16px 320x180", 320, 180, {{20, 10, 200, 150}}, pix, 12);
+            testEncode(ctx, "encode fill, odd box edges", 162, 90, {{7, 3, 61, 47}, {100, 40, 170, 120}}, fill, 13);
+        }
+
+        testYunetDecode();
+
+        // Static boxes entirely outside the frame are a configuration error, not "hide nothing".
+        {
+            bool threw = false;
+            try {
+                makeDetector("static:5000,5000,10,10")->validate(640, 480, false);
+            } catch (const std::exception&) {
+                threw = true;
+            }
+            bool ok = threw;
+            try {
+                makeDetector("static:600,400,100,100")->validate(640, 480, false);  // partly inside: fine
+            } catch (const std::exception&) {
+                ok = false;
+            }
+            check("static boxes outside the frame are rejected at start", ok);
+        }
+
+        // A failing detector hides the whole frame (fail closed) and leaves the hold alone.
+        {
+            struct Flaky : Detector {
+                int calls = 0;
+                std::string name() const override { return "flaky"; }
+                void detect(const FrameInfo&, std::vector<Box>& out) override {
+                    if (++calls == 2) throw std::runtime_error("boom");
+                    out = {Box{10, 10, 20, 20}};
+                }
+            } flaky;
+            BoxHold hold(0);
+            FrameInfo f{0, 64, 48, nullptr, nullptr};
+            std::vector<Box> out;
+            std::string err;
+            bool ok = detectOrHideAll(flaky, f, hold, out, err) && out.size() == 1 && out[0].x1 == 20;
+            ok = ok && !detectOrHideAll(flaky, f, hold, out, err) && err == "boom" && out.size() == 1 &&
+                 out[0].x0 == 0 && out[0].y0 == 0 && out[0].x1 == 64 && out[0].y1 == 48;
+            ok = ok && detectOrHideAll(flaky, f, hold, out, err) && out.size() == 1 && out[0].x1 == 20;
+            check("detector error hides the whole frame, then recovers", ok);
+        }
+
+        // Reservoir: exact below capacity, bounded memory and a fair sample above it.
+        {
+            Reservoir small(1000);
+            for (int i = 1; i <= 100; ++i) small.add(double(i));
+            Summary s = small.summary();
+            bool ok = s.n == 100 && s.p50 == 50.0 && s.p99 == 99.0 && !small.sampled();
+            Reservoir big(1000);
+            for (int i = 0; i < 200000; ++i) big.add(double(i % 1000));
+            s = big.summary();
+            ok = ok && big.sampled() && s.n == 200000 && std::abs(s.p50 - 500.0) < 60.0;
+            check("reservoir statistics: exact when small, sampled and bounded when large", ok);
+        }
+
         // BoxHold: a box survives exactly `hold` missed frames, and a re-detection resets it.
         {
             BoxHold hold(2);
@@ -276,6 +457,9 @@ int main(int argc, char** argv) {
             std::printf("note  ncnn is built in; run with --ncnn-device N to test the shared device\n");
         }
 
+        if (opts.validation || ncnn_gpu >= 0)
+            check("no validation-layer errors", VulkanContext::validationErrorCount() == 0,
+                  std::to_string(VulkanContext::validationErrorCount()) + " errors");
         std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");
         ctx_owner.reset();  // before ncnn destroys the device
         if (ncnn_gpu >= 0) ncnnCloseDevice(nd);

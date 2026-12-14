@@ -20,16 +20,18 @@ The file starts with `#` metadata lines: version, git revision, UTC date, device
 | `gpu_upload_ms` | GPU timestamps | staging → device-local buffer copy |
 | `gpu_convert_ms` | GPU | YUYV → RGBA compute pass (writes both the raw and the output image) |
 | `gpu_anonymize_ms` | GPU | anonymize compute pass (only the boxes' bounding rectangle) |
-| `gpu_output_ms` | GPU | blit to the swapchain and/or readback copy. With a window this batch waits on the swapchain-acquire semaphore, so it can include that wait. |
+| `gpu_output_ms` | GPU | `--output` encode (anonymized RGBA → YUYV), blit to the swapchain and/or readback copy. With a window this batch waits on the swapchain-acquire semaphore, so it can include that wait. |
 | `gpu_total_ms` | GPU | first → last timestamp of the frame |
 | `boxes` | | boxes after padding and clipping |
 | `presented` | | 1 if the frame was presented |
+| `det_error` | | 1 if the detector failed on this frame and the whole frame was hidden |
+| `sink_ms` | CPU | `--output` only: waiting for this frame's GPU work after submit, plus writing it to the sink. Not included in `capture_to_submit_ms`. |
 
 GPU stage times come from `vkCmdWriteTimestamp` × `timestampPeriod`, masked to `timestampValidBits`. If the queue reports no timestamp support, the GPU columns stay empty. **GPU ticks and CPU clock readings are never put on one time axis**: there are no calibrated timestamps yet (`VK_KHR_calibrated_timestamps`). GPU stages are durations, and stages of consecutive frames can overlap.
 
 ## Summary statistics
 
-Warm-up frames are excluded. Percentiles use the nearest rank. `obscura_rt` prints mean/p50/p95/p99 at exit, and `tools/summarize.py` computes the same from the CSV. FPS is submitted frames ÷ wall time between the first and last measured submit.
+Warm-up frames are excluded. Percentiles use the nearest rank. `obscura_rt` prints mean/p50/p95/p99 at exit, and `tools/summarize.py` computes the same from the CSV. Rows are written to the CSV as soon as each frame's GPU timings are known, so memory does not grow with the run. Up to 131 072 measured frames the exit summary is exact; beyond that it is computed from a fixed-size uniform random sample (fixed seed) and says so, while `n` still counts every frame. Use the CSV and `tools/summarize.py` for exact numbers on long runs. FPS is submitted frames ÷ wall time between the first and last measured submit.
 
 ## Protocol (v2)
 

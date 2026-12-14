@@ -9,6 +9,7 @@
 // Includes ncnn, so no <vulkan/vulkan.h> here (see include/ncnn_device.h).
 
 #include "detector.h"
+#include "yunet_decode.h"
 
 #include <algorithm>
 #include <chrono>
@@ -162,58 +163,22 @@ private:
     }
 
     void decode(const FrameInfo& f, std::vector<Box>& out) {
-        cand_.clear();
+        YunetLevel levels[3];
         for (int s = 0; s < 3; ++s) {
-            const int stride = kStrides[s], cols = kIn / stride, rows = kIn / stride;
             const ncnn::Mat &cls = outs_[s], &obj = outs_[3 + s], &bbox = outs_[6 + s];
-            if (int(cls.total()) != cols * rows || int(bbox.total()) != cols * rows * 4)
+            const size_t n = size_t(kIn / kStrides[s]) * size_t(kIn / kStrides[s]);
+            if (cls.total() != n || obj.total() != n || bbox.total() != n * 4)
                 throw std::runtime_error("yunet: unexpected output shape");
-            const float* pc = cls;
-            const float* po = obj;
-            const float* pb = bbox;
-            for (int i = 0; i < cols * rows; ++i) {
-                const float score =
-                    std::sqrt(std::clamp(pc[i], 0.f, 1.f) * std::clamp(po[i], 0.f, 1.f));
-                if (score < score_) continue;
-                const int r = i / cols, c = i % cols;
-                const float cx = (float(c) + pb[i * 4 + 0]) * float(stride);
-                const float cy = (float(r) + pb[i * 4 + 1]) * float(stride);
-                const float w = std::exp(pb[i * 4 + 2]) * float(stride);
-                const float h = std::exp(pb[i * 4 + 3]) * float(stride);
-                cand_.push_back({cx - 0.5f * w, cy - 0.5f * h, cx + 0.5f * w, cy + 0.5f * h, score});
-            }
+            levels[s] = {kStrides[s], cls, obj, bbox, n};
         }
-        std::sort(cand_.begin(), cand_.end(), [](const Cand& a, const Cand& b) { return a.score > b.score; });
-        const float inv = 1.f / scale_;
-        std::vector<bool> dead(cand_.size(), false);
-        for (size_t i = 0; i < cand_.size(); ++i) {
-            if (dead[i]) continue;
-            const Cand& a = cand_[i];
-            for (size_t j = i + 1; j < cand_.size(); ++j)
-                if (!dead[j] && iouf(a, cand_[j]) > nms_) dead[j] = true;
-            Box b;
-            b.x0 = int32_t(std::floor(a.x0 * inv));
-            b.y0 = int32_t(std::floor(a.y0 * inv));
-            b.x1 = int32_t(std::ceil(a.x1 * inv));
-            b.y1 = int32_t(std::ceil(a.y1 * inv));
-            b.score = a.score;
-            b.x0 = std::max(0, b.x0);
-            b.y0 = std::max(0, b.y0);
-            b.x1 = std::min(int32_t(f.width), b.x1);
-            b.y1 = std::min(int32_t(f.height), b.y1);
-            if (b.x1 > b.x0 && b.y1 > b.y0) out.push_back(b);
-        }
-    }
-
-    struct Cand {
-        float x0, y0, x1, y1, score;
-    };
-    static float iouf(const Cand& a, const Cand& b) {
-        const float ix = std::max(0.f, std::min(a.x1, b.x1) - std::max(a.x0, b.x0));
-        const float iy = std::max(0.f, std::min(a.y1, b.y1) - std::max(a.y0, b.y0));
-        const float inter = ix * iy;
-        const float uni = (a.x1 - a.x0) * (a.y1 - a.y0) + (b.x1 - b.x0) * (b.y1 - b.y0) - inter;
-        return uni > 0.f ? inter / uni : 0.f;
+        YunetDecodeParams p;
+        p.input = kIn;
+        p.scale = scale_;
+        p.frame_width = f.width;
+        p.frame_height = f.height;
+        p.score = score_;
+        p.nms = nms_;
+        yunetDecode(levels, 3, p, out);
     }
 
     ncnn::Net net_;
@@ -227,7 +192,6 @@ private:
     float scale_ = 1.f;
     ncnn::Mat in_;
     std::vector<ncnn::Mat> outs_;
-    std::vector<Cand> cand_;
     DetectTimings t_;
 };
 

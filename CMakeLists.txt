@@ -13,6 +13,11 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 option(OBSCURA_BUILD_TESTS "Build the GPU self-test" ON)
+option(OBSCURA_SANITIZE "Build with AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(OBSCURA_SANITIZE)
+  add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
+  add_link_options(-fsanitize=address,undefined)
+endif()
 
 find_package(Vulkan REQUIRED COMPONENTS glslc)
 find_package(glfw3 3.3 REQUIRED)
@@ -47,7 +52,8 @@ endif()
 
 # ---- shaders: GLSL -> SPIR-V, embedded into the binary as uint32 arrays
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp)
+set(SHADERS shaders/yuyv_to_rgba.comp shaders/anonymize.comp shaders/anonymize_serial.comp
+            shaders/rgba_to_yuyv.comp)
 set(SHADER_INCS)
 foreach(src ${SHADERS})
   get_filename_component(name ${src} NAME)
@@ -82,6 +88,8 @@ add_library(obscura_core STATIC
   src/reference.cpp
   src/mjpeg.cpp
   src/ncnn_device.cpp
+  src/frame_sink.cpp
+  src/yunet_decode.cpp
   src/yunet_detector.cpp)
 add_dependencies(obscura_core obscura_shaders)
 target_include_directories(obscura_core PUBLIC include PRIVATE ${SHADER_OUT_DIR})

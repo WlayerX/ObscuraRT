@@ -24,6 +24,17 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 - [x] `--list-formats` for checking what a camera can deliver
 - [x] MJPEG input: CPU decode with libjpeg-turbo into YUYV, timed as `decode_ms`, picked automatically or with `--pixfmt`, round-trip self-test
 - [ ] MJPEG decode off the capture thread (1080p decode is about 10 ms inline)
+
+### Safety, output and robustness (Dec 2026)
+- [x] `--unsafe-debug` gate: side-by-side, raw dumps, raw recording, `--detector none`, pixelation below 8 px and the Space/S keys need it
+- [x] Option checks: `--pad` ≥ 0, `--block` 1–256, `--fill` 0–255, whole-number checks with readable errors; a `static:` box outside the frame is an error
+- [x] Fail closed on detector errors (`--on-detector-error full|exit`, `det_error` column)
+- [x] `--output`: raw YUYV file, stdout (into ffmpeg) and v4l2loopback, encoded on the GPU from the anonymized image only
+- [ ] Try `--output v4l2:` with v4l2loopback on real hardware (browser, OBS, a video call)
+- [x] Streamed CSV and fixed-memory summary for long runs
+- [x] CI: validation layers fail the self-test, ASan + UBSan job, ncnn + YuNet job; YuNet decode/NMS unit tests without ncnn
+- [x] Pinned downloads: pnnx archive SHA-256, ncnn tag → commit check
+- [ ] Camera reconnect after a USB drop (today the run ends after 3 s without frames)
 - [x] Replay pacing (`--fps` for file/test input)
 
 ### Performance pass (Dec 2026)
@@ -61,7 +72,7 @@ The status table in [README.md](README.md#status) is the source of truth. This f
 ## Later (2027)
 - Permissive default detector decided (licensing, see README)
 - Blur mode
-- Video file output, Vulkan Video encode
+- Encoded video file output inside ObscuraRT, Vulkan Video encode (until then `--output file:-` into ffmpeg)
 - `VK_KHR_present_wait` "present completed" timing, calibrated CPU/GPU timestamps
 - Investigate importing V4L2 buffers directly (dma-buf → `VK_EXT_external_memory_dma_buf`) to remove the staging memcpy
 

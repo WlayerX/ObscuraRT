@@ -81,6 +81,8 @@ public:
     VulkanContext& operator=(const VulkanContext&) = delete;
 
     static void listDevices();
+    /// Validation-layer messages of error severity seen so far (all contexts in the process).
+    static uint32_t validationErrorCount();
 
     VkInstance instance() const { return instance_; }
     VkPhysicalDevice physicalDevice() const { return physical_device_; }
