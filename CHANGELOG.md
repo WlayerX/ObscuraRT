@@ -15,6 +15,9 @@
 - **Reconnect** (`--reconnect S`, default 10 s): when a camera stops delivering frames, it is reopened with backoff; the frame size must stay the same. Nothing is shown or sent while it is gone.
 - **Capture thread** (`--capture-thread auto|on|off`, auto = cameras): capture and MJPEG decode overlap detection and GPU work. A slow pipeline drops the oldest queued camera frame. Files and the test pattern stay on the main thread by default, so benchmarks are unchanged.
 
+### Fixes
+- **MJPEG colour range.** Webcam MJPEG frames are full-range JPEG (Y and C 0..255, `V4L2_COLORSPACE_JPEG`), but they were passed on as if they were limited-range BT.601 YUYV, which crushed blacks and clipped whites in the shown frame and in the face detector's input. They are now rescaled to limited range when decoded (a lookup table per sample).
+
 ### Long runs
 - The CSV is streamed as frames complete instead of being written at exit, and the exit summary uses a fixed-size random sample (exact up to 131 072 frames), so memory no longer grows with the run. 200 000 frames: peak RSS 101 MB, against 91 MB for 2 000.
 

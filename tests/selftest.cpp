@@ -512,6 +512,26 @@ int main(int argc, char** argv) {
             err /= double(back.size());
             check("mjpeg round trip (q95, 4:2:2) mean abs error < 3", ok && err < 3.0,
                   ok ? std::to_string(err) : codec.error());
+            // Black (Y 16) and white (Y 235) survive the full-range JPEG round trip: decoded
+            // MJPEG is rescaled to limited range, so blacks are not crushed nor whites clipped.
+            {
+                std::vector<uint8_t> bw(size_t(w) * h * 2), j2, out(bw.size());
+                for (size_t i = 0; i < bw.size(); i += 4) {
+                    const uint8_t yv = (i / (size_t(w) * 2)) < h / 2 ? 16 : 235;
+                    bw[i] = bw[i + 2] = yv;
+                    bw[i + 1] = bw[i + 3] = 128;
+                }
+                bool rok = codec.encodeYuyv(bw.data(), w, h, 95, j2) && codec.decode(j2.data(), j2.size(), w, h, out.data());
+                const int top = out[0], bottom = out[size_t(h - 1) * w * 2];
+                uint32_t pw = 0, ph = 0;
+                rok = rok && std::abs(top - 16) <= 1 && std::abs(bottom - 235) <= 1;
+                rok = rok && codec.probe(j2.data(), j2.size(), pw, ph) && pw == w && ph == h;
+                std::vector<uint8_t> crop(size_t(w - 2) * (h - 1) * 2);
+                rok = rok && codec.decodeCropped(j2.data(), j2.size(), w - 2, h - 1, crop.data()) &&
+                      std::abs(int(crop[0]) - 16) <= 1;
+                check("mjpeg full-range <-> limited-range mapping (black 16, white 235), probe, crop", rok,
+                      "top " + std::to_string(top) + ", bottom " + std::to_string(bottom));
+            }
             std::vector<uint8_t> broken(jpeg.begin(), jpeg.begin() + 16);
             check("mjpeg rejects a truncated header", !codec.decode(broken.data(), broken.size(), w, h, back.data()));
             check("mjpeg rejects a size mismatch", !codec.decode(jpeg.data(), jpeg.size(), w * 2, h, back.data()));
